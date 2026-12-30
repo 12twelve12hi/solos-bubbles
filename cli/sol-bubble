@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-sol-bubble — Production CLI for the Sol:OS Calm Human + AI-Controllable Bubbles Control Plane.
+sol-bubble — Hardened Production CLI for the Sol:OS Calm Human + AI-Controllable Bubbles Control Plane.
 
-Drives every `bubbles.*` primitive over loopback HTTP (`http://127.0.0.1:8765/v1/rpc`, with
-automatic `adb forward tcp:8765 tcp:8765` helper) or directly over ADB broadcast
-(`--transport adb`), plus live SSE event streaming (`events`).
+Drives every `bubbles.*` primitive over authenticated loopback HTTP (`http://127.0.0.1:8765/v1/rpc`,
+with separate `--host-port` / `--device-port` ADB forwarding and automatic device token loading)
+or over honest base64 ADB broadcast (`--transport adb`), plus live SSE event streaming (`events`).
 """
 
 from __future__ import annotations
@@ -12,437 +12,33 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import subprocess
 import sys
-import time
-import urllib.error
-import urllib.request
-import uuid
+from pathlib import Path
 from typing import Any
 
+# Ensure sibling shared client module is importable whether run as script or via SourceFileLoader.
+_CLI_DIR = str(Path(__file__).resolve().parent)
+if _CLI_DIR not in sys.path:
+    sys.path.insert(0, _CLI_DIR)
 
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 8765
-BROADCAST_ACTION = "com.daylight.solos.bubbles.ACTION_RPC"
-APP_PACKAGE = "com.daylight.solos.bubbles"
-SERVICE_COMPONENT = f"{APP_PACKAGE}/.controlplane.BubblesControlPlaneService"
-RPC_LOGCAT_TAG = "SolOsBubblesRpc"
-RPC_LOGCAT_PREFIX = "RPC_RESPONSE:"
+import sol_bubbles_client as client  # noqa: E402
 
-BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
-    "research": {
-        "presetName": "Research",
-        "replaceExistingEphemeral": True,
-        "autonomyTier": "silent_stage",
-        "bubbles": [
-            {
-                "kind": "link",
-                "target": {
-                    "packageName": APP_PACKAGE,
-                    "link": {
-                        "url": "https://daylightcomputer.com/product",
-                        "readerMode": True,
-                    },
-                },
-                "label": "Daylight LivePaper",
-                "presentation": "collapsed_dock",
-                "pinPolicy": "ephemeral",
-            },
-            {
-                "kind": "app",
-                "target": {"packageName": "md.obsidian"},
-                "label": "Obsidian",
-                "presentation": "collapsed_dock",
-                "pinPolicy": "session_pinned",
-            },
-            {
-                "kind": "micro_tool",
-                "target": {"packageName": APP_PACKAGE},
-                "label": "Research Notes",
-                "presentation": "collapsed_dock",
-                "pinPolicy": "ephemeral",
-                "microToolSpec": {
-                    "toolType": "scratchpad",
-                    "title": "Research Scratchpad",
-                    "body": "Capture key insights while reading.",
-                },
-            },
-        ],
-    },
-    "focus": {
-        "presetName": "Focus",
-        "replaceExistingEphemeral": True,
-        "autonomyTier": "silent_stage",
-        "bubbles": [
-            {
-                "kind": "micro_tool",
-                "target": {"packageName": APP_PACKAGE},
-                "label": "Focus Timer",
-                "presentation": "collapsed_dock",
-                "pinPolicy": "session_pinned",
-                "microToolSpec": {
-                    "toolType": "timer",
-                    "title": "Deep Work (25m)",
-                    "body": "Calm LivePaper focus session",
-                },
-            },
-        ],
-    },
-    "review": {
-        "presetName": "Review",
-        "replaceExistingEphemeral": True,
-        "autonomyTier": "silent_stage",
-        "bubbles": [
-            {
-                "kind": "conversation",
-                "target": {
-                    "packageName": "org.telegram.messenger",
-                    "conversationKey": "org.telegram.messenger:review-thread",
-                },
-                "label": "Review Thread",
-                "presentation": "collapsed_dock",
-                "pinPolicy": "ephemeral",
-            },
-            {
-                "kind": "micro_tool",
-                "target": {"packageName": APP_PACKAGE},
-                "label": "Review Checklist",
-                "presentation": "collapsed_dock",
-                "pinPolicy": "ephemeral",
-                "microToolSpec": {
-                    "toolType": "checklist",
-                    "title": "PR Review Checklist",
-                    "checklistItems": [
-                        {"id": "1", "text": "Verify monochrome contrast", "checked": False},
-                        {"id": "2", "text": "Check Wacom stylus hover", "checked": False},
-                        {"id": "3", "text": "Confirm zero idle overhead", "checked": False},
-                    ],
-                },
-            },
-        ],
-    },
-}
+DEFAULT_HOST = client.DEFAULT_HOST
+DEFAULT_PORT = client.DEFAULT_HOST_PORT
+DEFAULT_DEVICE_PORT = client.DEFAULT_DEVICE_PORT
+BROADCAST_ACTION = client.BROADCAST_ACTION
+APP_PACKAGE = client.APP_PACKAGE
+BUILTIN_PRESETS = client.BUILTIN_PRESETS
 
-
-def build_rpc_request(
-    method: str,
-    params: dict[str, Any],
-    actor: str,
-    agent_id: str | None,
-    auth_token: str | None,
-    req_id: str | None = None,
-) -> dict[str, Any]:
-    caller: dict[str, Any] = {"actor": actor}
-    if agent_id:
-        caller["agentId"] = agent_id
-    if auth_token:
-        caller["authToken"] = auth_token
-    return {
-        "jsonrpc": "2.0",
-        "id": req_id or str(uuid.uuid4())[:8],
-        "caller": caller,
-        "method": method,
-        "params": _strip_none(params),
-    }
-
-
-def _strip_none(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {k: _strip_none(v) for k, v in value.items() if v is not None}
-    if isinstance(value, list):
-        return [_strip_none(v) for v in value]
-    return value
-
-
-def _adb_base_cmd(serial: str | None) -> list[str]:
-    cmd = ["adb"]
-    if serial:
-        cmd.extend(["-s", serial])
-    return cmd
-
-
-def setup_adb_forward(port: int = DEFAULT_PORT, serial: str | None = None) -> tuple[bool, str]:
-    cmd = _adb_base_cmd(serial) + ["forward", f"tcp:{port}", f"tcp:{port}"]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, str(exc)
-    output = (proc.stdout or proc.stderr).strip()
-    return proc.returncode == 0, output
-
-
-def _build_http_headers(
-    actor: str | None,
-    agent_id: str | None,
-    auth_token: str | None,
-    content_type: str | None = "application/json",
-) -> dict[str, str]:
-    headers: dict[str, str] = {}
-    if content_type:
-        headers["Content-Type"] = content_type
-    if actor:
-        headers["X-Actor"] = actor
-    if agent_id:
-        headers["X-Agent-Id"] = agent_id
-    if auth_token:
-        headers["Authorization"] = f"Bearer {auth_token}"
-    return headers
-
-
-def send_http(
-    host: str,
-    port: int,
-    payload: dict[str, Any],
-    *,
-    auto_forward: bool = False,
-    serial: str | None = None,
-    timeout: float = 10.0,
-) -> dict[str, Any]:
-    url = f"http://{host}:{port}/v1/rpc"
-    body = json.dumps(payload).encode("utf-8")
-    caller = payload.get("caller") or {}
-    headers = _build_http_headers(
-        actor=caller.get("actor"),
-        agent_id=caller.get("agentId"),
-        auth_token=caller.get("authToken"),
-    )
-
-    def _do_request() -> dict[str, Any]:
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-
-    try:
-        return _do_request()
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
-            return {
-                "jsonrpc": "2.0",
-                "id": payload["id"],
-                "ok": False,
-                "error": {
-                    "code": "INTERNAL_ERROR",
-                    "message": f"HTTP {exc.code} from {url}: {raw}",
-                },
-            }
-    except urllib.error.URLError as exc:
-        if auto_forward and host in ("127.0.0.1", "localhost"):
-            ok, msg = setup_adb_forward(port=port, serial=serial)
-            if ok:
-                try:
-                    return _do_request()
-                except urllib.error.URLError as retry_exc:
-                    exc = retry_exc
-            else:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": payload["id"],
-                    "ok": False,
-                    "error": {
-                        "code": "INTERNAL_ERROR",
-                        "message": (
-                            f"HTTP control plane unreachable at {url} ({exc}); "
-                            f"auto adb forward failed: {msg}"
-                        ),
-                    },
-                }
-        hint = (
-            f" Run `sol-bubble setup-adb --port {port}` or `adb forward tcp:{port} tcp:{port}`."
-            if host in ("127.0.0.1", "localhost")
-            else ""
-        )
-        return {
-            "jsonrpc": "2.0",
-            "id": payload["id"],
-            "ok": False,
-            "error": {
-                "code": "INTERNAL_ERROR",
-                "message": f"HTTP control plane unreachable at {url}: {exc}.{hint}",
-            },
-        }
-
-
-def parse_adb_rpc_response(text: str, req_id: str) -> dict[str, Any] | None:
-    """Extract JSON RpcResponse from ordered broadcast result data or logcat marker."""
-    marker = f"{RPC_LOGCAT_PREFIX}{req_id}:"
-    for line in reversed(text.splitlines()):
-        idx = line.find(marker)
-        if idx != -1:
-            candidate = line[idx + len(marker) :].strip()
-            try:
-                return json.loads(candidate)
-            except json.JSONDecodeError:
-                continue
-    m = re.search(r'data="(\{.*\})"', text)
-    if m:
-        unescaped = m.group(1).replace('\\"', '"')
-        try:
-            return json.loads(unescaped)
-        except json.JSONDecodeError:
-            pass
-    return None
-
-
-def send_adb(
-    serial: str | None,
-    payload: dict[str, Any],
-    *,
-    poll_timeout_s: float = 2.0,
-) -> dict[str, Any]:
-    req_id = str(payload["id"])
-    compact = json.dumps(payload, separators=(",", ":"))
-    base = _adb_base_cmd(serial)
-
-    # Clear tag buffer only if possible; ignore errors.
-    cmd = base + [
-        "shell",
-        "am",
-        "broadcast",
-        "-a",
-        BROADCAST_ACTION,
-        "-p",
-        APP_PACKAGE,
-        "--es",
-        "payload",
-        compact,
-    ]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "ok": False,
-            "error": {"code": "INTERNAL_ERROR", "message": f"ADB broadcast failed: {exc}"},
-        }
-
-    if proc.returncode != 0:
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "ok": False,
-            "error": {
-                "code": "INTERNAL_ERROR",
-                "message": (proc.stderr or proc.stdout).strip() or "ADB broadcast returned non-zero",
-            },
-        }
-
-    # 1) Check if ordered broadcast result already carried JSON data.
-    parsed = parse_adb_rpc_response(proc.stdout, req_id)
-    if parsed is not None:
-        return parsed
-
-    # 2) Poll logcat for structured `RPC_RESPONSE:<id>:<json>` or result file.
-    deadline = time.monotonic() + poll_timeout_s
-    while time.monotonic() < deadline:
-        log_cmd = base + ["logcat", "-d", "-s", f"{RPC_LOGCAT_TAG}:I"]
-        log_proc = subprocess.run(log_cmd, capture_output=True, text=True, check=False, timeout=5)
-        if log_proc.returncode == 0:
-            parsed = parse_adb_rpc_response(log_proc.stdout, req_id)
-            if parsed is not None:
-                return parsed
-        file_cmd = base + [
-            "shell",
-            "cat",
-            f"/sdcard/Android/data/{APP_PACKAGE}/files/rpc_response_{req_id}.json",
-        ]
-        file_proc = subprocess.run(file_cmd, capture_output=True, text=True, check=False, timeout=5)
-        if file_proc.returncode == 0 and file_proc.stdout.strip().startswith("{"):
-            try:
-                return json.loads(file_proc.stdout.strip())
-            except json.JSONDecodeError:
-                pass
-        time.sleep(0.15)
-
-    return {
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "ok": True,
-        "result": {
-            "transport": "adb_broadcast",
-            "dispatched": True,
-            "stdout": proc.stdout.strip(),
-            "stderr": proc.stderr.strip(),
-        },
-    }
-
-
-def stream_events(
-    host: str,
-    port: int,
-    *,
-    actor: str | None = None,
-    agent_id: str | None = None,
-    auth_token: str | None = None,
-    max_events: int | None = None,
-    timeout: float | None = None,
-    raw: bool = False,
-    out_stream: Any = None,
-) -> int:
-    """Subscribe to GET /v1/events SSE stream and print parsed ReactiveEvent frames."""
-    writer = out_stream or sys.stdout
-    url = f"http://{host}:{port}/v1/events"
-    headers = _build_http_headers(actor, agent_id, auth_token, content_type=None)
-    headers["Accept"] = "text/event-stream"
-    req = urllib.request.Request(url, headers=headers, method="GET")
-
-    count = 0
-    event_type: str | None = None
-    event_id: str | None = None
-    data_lines: list[str] = []
-
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            for raw_line in resp:
-                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                if raw:
-                    writer.write(line + "\n")
-                    writer.flush()
-                if not line:
-                    if data_lines:
-                        data_str = "\n".join(data_lines)
-                        if not raw:
-                            try:
-                                parsed = json.loads(data_str)
-                                writer.write(json.dumps(parsed) + "\n")
-                            except json.JSONDecodeError:
-                                writer.write(
-                                    json.dumps(
-                                        {"id": event_id, "event": event_type, "data": data_str}
-                                    )
-                                    + "\n"
-                                )
-                            writer.flush()
-                        count += 1
-                        event_type = None
-                        event_id = None
-                        data_lines = []
-                        if max_events is not None and count >= max_events:
-                            return 0
-                    continue
-                if line.startswith(":"):
-                    continue
-                if line.startswith("event:"):
-                    event_type = line[len("event:") :].strip()
-                elif line.startswith("id:"):
-                    event_id = line[len("id:") :].strip()
-                elif line.startswith("data:"):
-                    data_lines.append(line[len("data:") :].strip())
-    except KeyboardInterrupt:
-        return 0
-    except (urllib.error.URLError, TimeoutError) as exc:
-        err = {
-            "ok": False,
-            "error": {"code": "INTERNAL_ERROR", "message": f"SSE stream error at {url}: {exc}"},
-        }
-        writer.write(json.dumps(err, indent=2) + "\n")
-        writer.flush()
-        return 1
-    return 0
+# Re-export key helpers for callers & tests.
+build_rpc_request = client.build_rpc_request
+setup_adb_forward = client.setup_adb_forward
+send_http = client.send_http
+send_adb = client.send_adb
+stream_events = client.stream_events
+resolve_auth_token = client.resolve_auth_token
+parse_adb_rpc_response = client.parse_ordered_broadcast_response
 
 
 def _build_geometry(args: argparse.Namespace) -> dict[str, Any] | None:
@@ -468,17 +64,44 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument("--transport", choices=["http", "adb"], default="http")
     p.add_argument("--host", default=os.environ.get("SOLOS_BUBBLES_HOST", DEFAULT_HOST))
     p.add_argument(
-        "--port", type=int, default=int(os.environ.get("SOLOS_BUBBLES_PORT", str(DEFAULT_PORT)))
+        "--host-port",
+        "--port",
+        dest="host_port",
+        type=int,
+        default=int(os.environ.get("SOLOS_BUBBLES_PORT", str(DEFAULT_PORT))),
+        help="Local host loopback port (default: 8765)",
     )
-    p.add_argument("--serial", default=os.environ.get("ADB_SERIAL"), help="ADB device serial")
+    p.add_argument(
+        "--device-port",
+        dest="device_port",
+        type=int,
+        default=int(os.environ.get("SOLOS_BUBBLES_DEVICE_PORT", str(DEFAULT_DEVICE_PORT))),
+        help="Device loopback control-plane port on DC-1 (default: 8765)",
+    )
+    p.add_argument(
+        "--serial",
+        default=client.resolve_serial(),
+        help="ADB device serial (defaults to ADB_SERIAL / ANDROID_SERIAL)",
+    )
     p.add_argument("--actor", choices=["human", "ai", "system"], default="ai")
     p.add_argument("--agent-id", default=os.environ.get("SOLOS_BUBBLES_AGENT_ID", "sol-bubble-cli"))
-    p.add_argument("--token", default=os.environ.get("SOLOS_BUBBLES_TOKEN"))
+    p.add_argument(
+        "--token",
+        default=None,
+        help="Explicit bearer token (otherwise auto-loaded from env or device via `adb shell run-as`)",
+    )
+    p.add_argument(
+        "--no-auto-token",
+        dest="no_auto_token",
+        action="store_true",
+        help="Disable automatic ADB token discovery from app-private filesDir",
+    )
     p.add_argument(
         "--auto-forward",
         action="store_true",
-        help="Automatically run `adb forward tcp:<port> tcp:<port>` if localhost HTTP is refused",
+        help="Automatically run `adb forward tcp:<host-port> tcp:<device-port>` if localhost HTTP is refused",
     )
+    p.add_argument("--timeout", type=float, default=10.0, help="Transport timeout in seconds")
     p.add_argument("--dry-run", action="store_true", help="Print JSON-RPC payload without sending")
 
     sub = p.add_subparsers(dest="command", required=True)
@@ -657,6 +280,7 @@ def make_parser() -> argparse.ArgumentParser:
     )
     s_stat.add_argument("--unread-count", dest="unreadCount", type=int)
     s_stat.add_argument("--caption", dest="shortCaption")
+    s_stat.add_argument("--clear-caption", dest="clearCaption", action="store_true")
 
     # dismiss
     s_dis = sub.add_parser("dismiss", help="bubbles.dismiss")
@@ -685,17 +309,25 @@ def make_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not replace existing ephemeral AI bubbles",
     )
+    s_pre.add_argument(
+        "--mode",
+        choices=["atomic", "best_effort"],
+        default="atomic",
+        help="Transactional apply mode (default: atomic)",
+    )
     s_pre.add_argument("--reason")
 
     # audit (alias audit-log)
     s_aud = sub.add_parser("audit", aliases=["audit-log"], help="bubbles.get_audit_log")
     s_aud.add_argument("--since-seq", dest="sinceSeq", type=int, default=0)
     s_aud.add_argument("--limit", type=int, default=50)
+    s_aud.add_argument("--paginated", action="store_true")
 
     # events (live SSE tailer)
     s_evt = sub.add_parser("events", help="Stream live ReactiveEvent frames from GET /v1/events")
+    s_evt.add_argument("--last-event-id", dest="lastEventId", default=None)
     s_evt.add_argument("--max-events", dest="maxEvents", type=int, default=None)
-    s_evt.add_argument("--timeout", type=float, default=None)
+    s_evt.add_argument("--timeout", dest="eventsTimeout", type=float, default=None)
     s_evt.add_argument("--raw", action="store_true", help="Print raw SSE lines")
 
     # set-focus
@@ -713,7 +345,8 @@ def make_parser() -> argparse.ArgumentParser:
 
     # setup-adb
     s_adb = sub.add_parser(
-        "setup-adb", help="Configure `adb forward tcp:<port> tcp:<port>` and start control service"
+        "setup-adb",
+        help="Configure `adb forward tcp:<host-port> tcp:<device-port>` and optionally start control service",
     )
     s_adb.add_argument(
         "--start-service",
@@ -725,15 +358,34 @@ def make_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _resolve_preset(spec: str, keep_existing: bool, reason: str | None) -> dict[str, Any]:
-    key = spec.lower()
-    if key in BUILTIN_PRESETS and not os.path.exists(spec):
-        params = json.loads(json.dumps(BUILTIN_PRESETS[key]))
+def _resolve_preset(
+    spec: str,
+    keep_existing: bool,
+    reason: str | None,
+    mode: str = "atomic",
+) -> dict[str, Any]:
+    key = spec.strip().lower()
+    if key in client.BUILTIN_PRESET_NAMES and not os.path.exists(spec):
+        canonical_name = BUILTIN_PRESETS[key]["presetName"]
+        if not keep_existing:
+            # Delegate directly to `:core-state` WorkspacePresetCatalog so Focus mode / rail tucking
+            # and deterministic stableKeys stay 100% consistent with the Console UI!
+            params: dict[str, Any] = {
+                "presetName": canonical_name,
+                "mode": mode,
+            }
+        else:
+            params = json.loads(json.dumps(BUILTIN_PRESETS[key]))
+            params["replaceExistingEphemeral"] = False
+            params["mode"] = mode
     else:
         with open(spec, "r", encoding="utf-8") as fh:
             params = json.load(fh)
-    if keep_existing:
-        params["replaceExistingEphemeral"] = False
+        if not isinstance(params, dict):
+            raise ValueError("Preset file must contain a JSON object.")
+        if keep_existing:
+            params["replaceExistingEphemeral"] = False
+        params.setdefault("mode", mode)
     if reason:
         params["reason"] = reason
     return params
@@ -817,7 +469,7 @@ def resolve_command_to_rpc(args: argparse.Namespace) -> tuple[str, dict[str, Any
             {
                 "id": args.bubbleId,
                 "label": args.label,
-                "microToolSpec": _strip_none(spec),
+                "microToolSpec": client.strip_none(spec),
                 "statusGlyph": args.statusGlyph,
                 "shortCaption": args.shortCaption,
                 "presentation": args.presentation,
@@ -845,6 +497,7 @@ def resolve_command_to_rpc(args: argparse.Namespace) -> tuple[str, dict[str, Any
                 "statusGlyph": args.statusGlyph,
                 "unreadCount": args.unreadCount,
                 "shortCaption": args.shortCaption,
+                "clearCaption": args.clearCaption if args.clearCaption else None,
             },
         )
     if cmd == "dismiss":
@@ -867,7 +520,7 @@ def resolve_command_to_rpc(args: argparse.Namespace) -> tuple[str, dict[str, Any
     if cmd in ("preset", "apply-preset"):
         return (
             "bubbles.apply_workspace_preset",
-            _resolve_preset(args.presetSpec, args.keepExisting, args.reason),
+            _resolve_preset(args.presetSpec, args.keepExisting, args.reason, args.mode),
         )
     if cmd in ("audit", "audit-log"):
         return (
@@ -875,6 +528,7 @@ def resolve_command_to_rpc(args: argparse.Namespace) -> tuple[str, dict[str, Any
             {
                 "sinceSeq": args.sinceSeq,
                 "limit": args.limit,
+                "paginated": args.paginated if args.paginated else None,
             },
         )
     if cmd == "set-focus":
@@ -899,17 +553,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "setup-adb":
         if args.dry_run:
-            cmd = _adb_base_cmd(args.serial) + ["forward", f"tcp:{args.port}", f"tcp:{args.port}"]
+            cmd = client.adb_base_cmd(args.serial) + [
+                "forward",
+                f"tcp:{args.host_port}",
+                f"tcp:{args.device_port}",
+            ]
             print(json.dumps({"ok": True, "dryRun": True, "command": cmd}, indent=2))
             return 0
-        ok, msg = setup_adb_forward(port=args.port, serial=args.serial)
+        ok, msg = setup_adb_forward(
+            host_port=args.host_port, device_port=args.device_port, serial=args.serial
+        )
         result: dict[str, Any] = {
             "ok": ok,
-            "forward": f"tcp:{args.port} -> tcp:{args.port}",
+            "forward": f"tcp:{args.host_port} -> tcp:{args.device_port}",
             "output": msg,
         }
+        overall_ok = ok
         if ok and args.startService:
-            svc_cmd = _adb_base_cmd(args.serial) + [
+            svc_cmd = client.adb_base_cmd(args.serial) + [
                 "shell",
                 "am",
                 "broadcast",
@@ -921,23 +582,38 @@ def main(argv: list[str] | None = None) -> int:
                 "control",
                 "start_overlay",
             ]
-            proc = subprocess.run(svc_cmd, capture_output=True, text=True, check=False)
-            result["serviceStart"] = {
-                "ok": proc.returncode == 0,
-                "output": (proc.stdout or proc.stderr).strip(),
-            }
+            try:
+                proc = subprocess.run(svc_cmd, capture_output=True, text=True, check=False, timeout=15)
+                svc_ok = proc.returncode == 0
+                svc_out = (proc.stdout or proc.stderr).strip()
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                svc_ok = False
+                svc_out = str(exc)
+            result["serviceStart"] = {"ok": svc_ok, "output": svc_out}
+            overall_ok = overall_ok and svc_ok
+            result["ok"] = overall_ok
         print(json.dumps(result, indent=2))
-        return 0 if ok else 1
+        return 0 if overall_ok else 1
 
     if args.command == "events":
+        eff_token = resolve_auth_token(
+            explicit_token=args.token,
+            actor=args.actor,
+            serial=args.serial,
+            auto_read_device=(not args.dry_run and not args.no_auto_token),
+        )
         if args.dry_run:
             print(
                 json.dumps(
                     {
                         "method": "GET",
-                        "url": f"http://{args.host}:{args.port}/v1/events",
-                        "headers": _build_http_headers(
-                            args.actor, args.agent_id, args.token, content_type=None
+                        "url": f"http://{args.host}:{args.host_port}/v1/events",
+                        "headers": client.build_http_headers(
+                            args.actor,
+                            args.agent_id,
+                            eff_token,
+                            content_type=None,
+                            extra_headers={"Last-Event-ID": args.lastEventId} if args.lastEventId else None,
                         ),
                     },
                     indent=2,
@@ -946,17 +622,38 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         return stream_events(
             args.host,
-            args.port,
+            args.host_port,
             actor=args.actor,
             agent_id=args.agent_id,
-            auth_token=args.token,
+            auth_token=eff_token,
+            last_event_id=args.lastEventId,
+            auto_forward=args.auto_forward,
+            device_port=args.device_port,
+            serial=args.serial,
             max_events=args.maxEvents,
-            timeout=args.timeout,
+            timeout=args.eventsTimeout,
             raw=args.raw,
         )
 
-    method, params = resolve_command_to_rpc(args)
-    payload = build_rpc_request(method, params, args.actor, args.agent_id, args.token)
+    try:
+        method, params = resolve_command_to_rpc(args)
+    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError) as exc:
+        err = {
+            "jsonrpc": "2.0",
+            "id": "cli-error",
+            "ok": False,
+            "error": {"code": "INVALID_ARGUMENT", "message": str(exc)},
+        }
+        print(json.dumps(err, indent=2))
+        return 1
+
+    eff_token = resolve_auth_token(
+        explicit_token=args.token,
+        actor=args.actor,
+        serial=args.serial,
+        auto_read_device=(not args.dry_run and not args.no_auto_token),
+    )
+    payload = build_rpc_request(method, params, args.actor, args.agent_id, eff_token)
 
     if args.dry_run:
         print(json.dumps(payload, indent=2))
@@ -965,13 +662,21 @@ def main(argv: list[str] | None = None) -> int:
     result = (
         send_http(
             args.host,
-            args.port,
+            args.host_port,
             payload,
+            auth_token=eff_token,
             auto_forward=args.auto_forward,
+            device_port=args.device_port,
             serial=args.serial,
+            timeout=args.timeout,
         )
         if args.transport == "http"
-        else send_adb(args.serial, payload)
+        else send_adb(
+            args.serial,
+            payload,
+            auth_token=eff_token,
+            poll_timeout_s=min(args.timeout, 5.0),
+        )
     )
     print(json.dumps(result, indent=2))
     return 0 if result.get("ok") else 1

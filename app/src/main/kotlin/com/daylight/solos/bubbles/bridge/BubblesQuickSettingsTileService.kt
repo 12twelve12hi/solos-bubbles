@@ -28,10 +28,17 @@ interface QuickSettingsTileDelegate {
 }
 
 /**
- * Android 13 (API 33) [TileService] allowing the user to toggle the calm monochrome Sol:OS
- * Bubble Rail (or observe Reading/Focus Mode status) directly from Quick Settings.
+ * Android 13 (API 33) active [TileService] (`ACTIVE_TILE=true`) allowing the user to toggle
+ * the calm monochrome Sol:OS Bubble Rail (or observe Reading/Focus Mode status) directly from
+ * Quick Settings. Because `ACTIVE_TILE=true` is declared in the manifest, [requestTileRefresh]
+ * triggers [onStartListening] cleanly whenever control-plane state changes.
  */
 class BubblesQuickSettingsTileService : TileService() {
+
+    override fun onTileAdded() {
+        super.onTileAdded()
+        refreshTileUi()
+    }
 
     override fun onStartListening() {
         super.onStartListening()
@@ -43,28 +50,46 @@ class BubblesQuickSettingsTileService : TileService() {
         val currentDelegate = delegate
         if (currentDelegate != null) {
             runCatching { currentDelegate.onToggleRailRequested() }
-        } else {
-            // Control plane service is not currently running in-process; wake it cleanly.
-            val toggleIntent = Intent(ACTION_TOGGLE_RAIL).apply {
-                setClassName(packageName, CONTROL_PLANE_SERVICE_CLASS)
-            }
-            val started = runCatching {
+            refreshTileUi()
+            return
+        }
+
+        // Control plane service is not currently running in-process; wake it cleanly.
+        val toggleIntent = Intent(ACTION_TOGGLE_RAIL).apply {
+            setClassName(packageName, CONTROL_PLANE_SERVICE_CLASS)
+        }
+        val started = runCatching {
+            startForegroundService(toggleIntent)
+            true
+        }.getOrElse {
+            runCatching {
                 startService(toggleIntent)
                 true
             }.getOrDefault(false)
-            if (!started) {
-                runCatching { startForegroundService(toggleIntent) }
-            }
         }
-        refreshTileUi()
+
+        if (started) {
+            // Once BubblesControlPlaneService starts, it registers `delegate` and invokes
+            // `requestTileRefresh()`, which updates this active tile with real attachment state.
+            qsTile?.let { tile ->
+                tile.state = Tile.STATE_INACTIVE
+                tile.label = TILE_LABEL
+                tile.subtitle = "Starting rail…"
+                tile.contentDescription = "$TILE_LABEL, Starting rail"
+                tile.updateTile()
+            }
+        } else {
+            refreshTileUi()
+        }
     }
 
     private fun refreshTileUi() {
         val tile = qsTile ?: return
-        val snapshot = runCatching { delegate?.getTileSnapshot() }.getOrNull()
+        val currentDelegate = delegate
+        val snapshot = runCatching { currentDelegate?.getTileSnapshot() }.getOrNull()
             ?: QuickSettingsTileSnapshot(railVisible = false, focusMode = FocusMode.OFF)
 
-        val isActive = snapshot.railVisible && snapshot.focusMode == FocusMode.OFF
+        val isActive = currentDelegate != null && snapshot.railVisible && snapshot.focusMode == FocusMode.OFF
         tile.state = if (isActive) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = TILE_LABEL
         tile.subtitle = formatSubtitle(snapshot)
@@ -84,8 +109,8 @@ class BubblesQuickSettingsTileService : TileService() {
         var delegate: QuickSettingsTileDelegate? = null
 
         /**
-         * Requests Android 13 SystemUI to refresh the Sol:OS Bubbles Quick Settings tile subtitle
-         * and active/inactive state after rail or focus mode changes.
+         * Requests Android 13 SystemUI to refresh the active Sol:OS Bubbles Quick Settings tile
+         * subtitle and active/inactive state after rail or focus mode changes.
          */
         fun requestTileRefresh(context: Context) {
             runCatching {

@@ -1,32 +1,36 @@
 #!/usr/bin/env python3
 """
-Zero-dependency MCP (Model Context Protocol) stdio JSON-RPC 2.0 server exposing
-all 12 Sol:OS Bubbles AI Control Plane primitives (`bubbles.*`) conforming strictly
+Zero-dependency, crash-resilient MCP (Model Context Protocol) stdio JSON-RPC 2.0 server exposing
+all 12 public AI Sol:OS Bubbles Control Plane primitives (`bubbles.*`) conforming strictly
 to `schema/bubbles-api.json`.
 
-Forwards tool calls to the DC-1 local loopback HTTP control plane
-(`http://127.0.0.1:8765/v1/rpc`, reachable over USB/Wireless ADB via
-`adb forward tcp:8765 tcp:8765`).
+Shares `cli/sol_bubbles_client.py` for authenticated loopback HTTP forwarding, automatic device
+bearer token loading (`files/controlplane_token`), separate host/device ports, and per-request
+error isolation (malformed parameters, timeouts, or transport errors NEVER crash the stdio loop).
 """
 
 from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
-import urllib.error
-import urllib.parse
-import urllib.request
-import uuid
+from pathlib import Path
 from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_CLI_DIR = str(_REPO_ROOT / "cli")
+if _CLI_DIR not in sys.path:
+    sys.path.insert(0, _CLI_DIR)
+
+import sol_bubbles_client as client  # noqa: E402
 
 DEFAULT_CONTROL_PLANE_URL = "http://127.0.0.1:8765/v1/rpc"
 CONTROL_PLANE_URL = os.environ.get("SOLOS_BUBBLES_URL", DEFAULT_CONTROL_PLANE_URL)
 AGENT_ID = os.environ.get("SOLOS_BUBBLES_AGENT_ID", "mcp-agent")
 AUTH_TOKEN = os.environ.get("SOLOS_BUBBLES_TOKEN")
-AUTO_ADB_FORWARD = os.environ.get("SOLOS_BUBBLES_AUTO_ADB_FORWARD", "0") in ("1", "true", "yes")
-ADB_SERIAL = os.environ.get("ADB_SERIAL")
+AUTO_ADB_FORWARD = os.environ.get("SOLOS_BUBBLES_AUTO_ADB_FORWARD", "0").lower() in ("1", "true", "yes")
+DEVICE_PORT = int(os.environ.get("SOLOS_BUBBLES_DEVICE_PORT", str(client.DEFAULT_DEVICE_PORT)))
+ADB_SERIAL = client.resolve_serial()
 
 GEOMETRY_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -37,6 +41,118 @@ GEOMETRY_SCHEMA: dict[str, Any] = {
         "widthDp": {"type": "integer", "minimum": 240, "maximum": 1200},
         "heightDp": {"type": "integer", "minimum": 160, "maximum": 1200},
         "offsetY": {"type": "integer", "minimum": 0},
+    },
+}
+
+MONOCHROME_ICON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["kind", "value"],
+    "properties": {
+        "kind": {"type": "string", "enum": ["app_monochrome", "glyph_name", "initials", "base64_1bit"]},
+        "value": {"type": "string", "minLength": 1},
+    },
+}
+
+CHECKLIST_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["id", "text", "checked"],
+    "properties": {
+        "id": {"type": "string"},
+        "text": {"type": "string", "maxLength": 120},
+        "checked": {"type": "boolean"},
+    },
+}
+
+MICRO_TOOL_ACTION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["id", "label"],
+    "properties": {
+        "id": {"type": "string"},
+        "label": {"type": "string", "maxLength": 24},
+        "primary": {"type": "boolean", "default": False},
+    },
+}
+
+MICRO_TOOL_SPEC_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["toolType", "title"],
+    "properties": {
+        "toolType": {
+            "type": "string",
+            "enum": ["timer", "scratchpad", "checklist", "agent_progress", "quick_capture", "custom_card"],
+        },
+        "title": {"type": "string", "maxLength": 64},
+        "body": {"type": ["string", "null"], "maxLength": 1024},
+        "progressFraction": {"type": ["number", "null"], "minimum": 0.0, "maximum": 1.0},
+        "checklistItems": {
+            "type": "array",
+            "maxItems": 12,
+            "items": CHECKLIST_ITEM_SCHEMA,
+        },
+        "actions": {
+            "type": "array",
+            "maxItems": 4,
+            "items": MICRO_TOOL_ACTION_SCHEMA,
+        },
+    },
+}
+
+LINK_TARGET_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["url"],
+    "properties": {
+        "url": {"type": "string", "format": "uri"},
+        "finalUrl": {"type": ["string", "null"], "format": "uri"},
+        "title": {"type": ["string", "null"], "maxLength": 160},
+        "domain": {"type": ["string", "null"], "maxLength": 128},
+        "readerMode": {"type": "boolean", "default": True},
+        "loadState": {
+            "type": "string",
+            "enum": ["queued", "loading", "ready", "hibernated", "error"],
+            "default": "queued",
+        },
+        "loadProgress": {"type": ["integer", "null"], "minimum": 0, "maximum": 100},
+        "readingTimeMin": {"type": ["integer", "null"], "minimum": 1},
+    },
+}
+
+BUBBLE_TARGET_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "packageName": {"type": ["string", "null"]},
+        "component": {"type": ["string", "null"]},
+        "intentUri": {"type": ["string", "null"]},
+        "shortcutId": {"type": ["string", "null"]},
+        "locusId": {"type": ["string", "null"]},
+        "conversationKey": {"type": ["string", "null"]},
+        "link": {"oneOf": [LINK_TARGET_SCHEMA, {"type": "null"}]},
+    },
+}
+
+WORKSPACE_PRESET_ENTRY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["kind", "target"],
+    "properties": {
+        "kind": {"type": "string", "enum": ["app", "conversation", "link", "micro_tool"]},
+        "target": BUBBLE_TARGET_SCHEMA,
+        "label": {"type": ["string", "null"]},
+        "presentation": {
+            "type": "string",
+            "enum": ["collapsed_dock", "expanded_floating", "expanded_side_sheet", "overflow"],
+        },
+        "geometry": GEOMETRY_SCHEMA,
+        "pinPolicy": {"type": "string", "enum": ["ephemeral", "session_pinned", "persistent"]},
+        "stableKey": {"type": ["string", "null"]},
+        "id": {"type": ["string", "null"]},
+        "microToolSpec": {"oneOf": [MICRO_TOOL_SPEC_SCHEMA, {"type": "null"}]},
+        "linkUpdate": {"oneOf": [LINK_TARGET_SCHEMA, {"type": "null"}]},
     },
 }
 
@@ -72,8 +188,8 @@ TOOLS: list[dict[str, Any]] = [
                         "enum": ["app", "conversation", "link", "micro_tool"],
                     },
                 },
-                "packageFilter": {"type": "string"},
-                "query": {"type": "string"},
+                "packageFilter": {"type": ["string", "null"]},
+                "query": {"type": ["string", "null"]},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 40},
             },
         },
@@ -89,18 +205,14 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
             "required": ["packageName"],
             "properties": {
+                "id": {"type": ["string", "null"]},
                 "packageName": {"type": "string", "minLength": 1},
-                "component": {"type": "string"},
-                "intentUri": {"type": "string"},
-                "label": {"type": "string", "maxLength": 48},
+                "component": {"type": ["string", "null"]},
+                "intentUri": {"type": ["string", "null"]},
+                "label": {"type": ["string", "null"], "maxLength": 48},
                 "presentation": {
                     "type": "string",
-                    "enum": [
-                        "collapsed_dock",
-                        "expanded_floating",
-                        "expanded_side_sheet",
-                        "overflow",
-                    ],
+                    "enum": ["collapsed_dock", "expanded_floating", "expanded_side_sheet", "overflow"],
                     "default": "collapsed_dock",
                 },
                 "autonomyTier": {
@@ -114,7 +226,7 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "ephemeral",
                 },
                 "geometry": GEOMETRY_SCHEMA,
-                "reason": {"type": "string", "maxLength": 160},
+                "reason": {"type": ["string", "null"], "maxLength": 160},
             },
         },
     },
@@ -130,19 +242,15 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["packageName"],
             "properties": {
                 "packageName": {"type": "string", "minLength": 1},
-                "shortcutId": {"type": "string"},
-                "locusId": {"type": "string"},
-                "conversationKey": {"type": "string"},
-                "intentUri": {"type": "string"},
-                "contactName": {"type": "string", "maxLength": 48},
+                "shortcutId": {"type": ["string", "null"]},
+                "locusId": {"type": ["string", "null"]},
+                "conversationKey": {"type": ["string", "null"]},
+                "intentUri": {"type": ["string", "null"]},
+                "contactName": {"type": ["string", "null"], "maxLength": 48},
+                "label": {"type": ["string", "null"], "maxLength": 48},
                 "presentation": {
                     "type": "string",
-                    "enum": [
-                        "collapsed_dock",
-                        "expanded_floating",
-                        "expanded_side_sheet",
-                        "overflow",
-                    ],
+                    "enum": ["collapsed_dock", "expanded_floating", "expanded_side_sheet", "overflow"],
                     "default": "collapsed_dock",
                 },
                 "autonomyTier": {
@@ -156,7 +264,7 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "ephemeral",
                 },
                 "geometry": GEOMETRY_SCHEMA,
-                "reason": {"type": "string", "maxLength": 160},
+                "reason": {"type": ["string", "null"], "maxLength": 160},
             },
         },
     },
@@ -173,15 +281,12 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "url": {"type": "string", "format": "uri"},
                 "readerMode": {"type": "boolean", "default": True},
-                "title": {"type": "string", "maxLength": 160},
+                "label": {"type": ["string", "null"], "maxLength": 48},
+                "title": {"type": ["string", "null"], "maxLength": 160},
+                "domain": {"type": ["string", "null"], "maxLength": 128},
                 "presentation": {
                     "type": "string",
-                    "enum": [
-                        "collapsed_dock",
-                        "expanded_floating",
-                        "expanded_side_sheet",
-                        "overflow",
-                    ],
+                    "enum": ["collapsed_dock", "expanded_floating", "expanded_side_sheet", "overflow"],
                     "default": "collapsed_dock",
                 },
                 "anchorEdge": {"type": "string", "enum": ["left", "right"]},
@@ -196,7 +301,7 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "ephemeral",
                 },
                 "geometry": GEOMETRY_SCHEMA,
-                "reason": {"type": "string", "maxLength": 160},
+                "reason": {"type": ["string", "null"], "maxLength": 160},
             },
         },
     },
@@ -211,53 +316,19 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
             "required": ["label", "microToolSpec"],
             "properties": {
-                "id": {"type": "string"},
+                "id": {"type": ["string", "null"]},
                 "label": {"type": "string", "minLength": 1, "maxLength": 48},
-                "monochromeIcon": {"type": "object"},
-                "microToolSpec": {
-                    "type": "object",
-                    "required": ["toolType", "title"],
-                    "properties": {
-                        "toolType": {
-                            "type": "string",
-                            "enum": [
-                                "timer",
-                                "scratchpad",
-                                "checklist",
-                                "agent_progress",
-                                "quick_capture",
-                                "custom_card",
-                            ],
-                        },
-                        "title": {"type": "string", "maxLength": 64},
-                        "body": {"type": "string", "maxLength": 1024},
-                        "progressFraction": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                        "checklistItems": {"type": "array", "items": {"type": "object"}},
-                        "actions": {"type": "array", "items": {"type": "object"}},
-                    },
-                },
+                "monochromeIcon": MONOCHROME_ICON_SCHEMA,
+                "microToolSpec": MICRO_TOOL_SPEC_SCHEMA,
                 "statusGlyph": {
                     "type": "string",
-                    "enum": [
-                        "idle",
-                        "loading",
-                        "running",
-                        "needs_human",
-                        "unread_count",
-                        "done",
-                        "error",
-                    ],
+                    "enum": ["idle", "loading", "running", "needs_human", "unread_count", "done", "error"],
                     "default": "idle",
                 },
-                "shortCaption": {"type": "string", "maxLength": 96},
+                "shortCaption": {"type": ["string", "null"], "maxLength": 96},
                 "presentation": {
                     "type": "string",
-                    "enum": [
-                        "collapsed_dock",
-                        "expanded_floating",
-                        "expanded_side_sheet",
-                        "overflow",
-                    ],
+                    "enum": ["collapsed_dock", "expanded_floating", "expanded_side_sheet", "overflow"],
                     "default": "collapsed_dock",
                 },
                 "autonomyTier": {
@@ -271,7 +342,7 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "ephemeral",
                 },
                 "geometry": GEOMETRY_SCHEMA,
-                "reason": {"type": "string", "maxLength": 160},
+                "reason": {"type": ["string", "null"], "maxLength": 160},
             },
         },
     },
@@ -289,13 +360,7 @@ TOOLS: list[dict[str, Any]] = [
                 "bubbleId": {"type": "string", "minLength": 1},
                 "presentation": {
                     "type": "string",
-                    "enum": [
-                        "collapsed_dock",
-                        "expanded_floating",
-                        "expanded_side_sheet",
-                        "overflow",
-                        "dismissed",
-                    ],
+                    "enum": ["collapsed_dock", "expanded_floating", "expanded_side_sheet", "overflow", "dismissed"],
                 },
                 "geometry": GEOMETRY_SCHEMA,
                 "autonomyTier": {
@@ -303,7 +368,7 @@ TOOLS: list[dict[str, Any]] = [
                     "enum": ["silent_stage", "subtle_nudge", "active_present"],
                     "default": "active_present",
                 },
-                "reason": {"type": "string", "maxLength": 160},
+                "reason": {"type": ["string", "null"], "maxLength": 160},
             },
         },
     },
@@ -321,20 +386,14 @@ TOOLS: list[dict[str, Any]] = [
                 "bubbleId": {"type": "string", "minLength": 1},
                 "statusGlyph": {
                     "type": "string",
-                    "enum": [
-                        "idle",
-                        "loading",
-                        "running",
-                        "needs_human",
-                        "unread_count",
-                        "done",
-                        "error",
-                    ],
+                    "enum": ["idle", "loading", "running", "needs_human", "unread_count", "done", "error"],
                 },
-                "unreadCount": {"type": "integer", "minimum": 0},
-                "shortCaption": {"type": "string", "maxLength": 96},
-                "microToolSpec": {"type": "object"},
-                "linkUpdate": {"type": "object"},
+                "unreadCount": {"type": ["integer", "null"], "minimum": 0},
+                "shortCaption": {"type": ["string", "null"], "maxLength": 96},
+                "clearCaption": {"type": "boolean", "default": False},
+                "reason": {"type": ["string", "null"], "maxLength": 160},
+                "microToolSpec": {"oneOf": [MICRO_TOOL_SPEC_SCHEMA, {"type": "null"}]},
+                "linkUpdate": {"oneOf": [LINK_TARGET_SCHEMA, {"type": "null"}]},
             },
         },
     },
@@ -348,7 +407,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "bubbleId": {"type": "string", "minLength": 1},
                 "recordUserVeto": {"type": "boolean", "default": False},
-                "reason": {"type": "string", "maxLength": 160},
+                "reason": {"type": ["string", "null"], "maxLength": 160},
             },
         },
     },
@@ -359,7 +418,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "additionalProperties": False,
             "properties": {
-                "agentId": {"type": "string"},
+                "agentId": {"type": ["string", "null"]},
                 "includePinned": {"type": "boolean", "default": False},
             },
         },
@@ -368,12 +427,12 @@ TOOLS: list[dict[str, Any]] = [
         "name": "bubbles.apply_workspace_preset",
         "description": (
             "Atomically stage a coordinated set of app, conversation, link, and micro-tool "
-            "bubbles as a calm workspace preset."
+            "bubbles as a calm workspace preset (or invoke built-in Research/Review/Focus presets)."
         ),
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
-            "required": ["presetName", "bubbles"],
+            "required": ["presetName"],
             "properties": {
                 "presetName": {"type": "string", "minLength": 1, "maxLength": 48},
                 "replaceExistingEphemeral": {"type": "boolean", "default": True},
@@ -382,12 +441,17 @@ TOOLS: list[dict[str, Any]] = [
                     "enum": ["silent_stage", "subtle_nudge", "active_present"],
                     "default": "silent_stage",
                 },
+                "mode": {
+                    "type": "string",
+                    "enum": ["atomic", "best_effort"],
+                    "default": "atomic",
+                },
                 "bubbles": {
                     "type": "array",
                     "maxItems": 8,
-                    "items": {"type": "object"},
+                    "items": WORKSPACE_PRESET_ENTRY_SCHEMA,
                 },
-                "reason": {"type": "string", "maxLength": 160},
+                "reason": {"type": ["string", "null"], "maxLength": 160},
             },
         },
     },
@@ -402,7 +466,9 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
             "properties": {
                 "sinceSeq": {"type": "integer", "minimum": 0, "default": 0},
+                "afterSeq": {"type": "integer", "minimum": 0, "default": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 256, "default": 50},
+                "paginated": {"type": "boolean", "default": False},
             },
         },
     },
@@ -411,18 +477,14 @@ TOOLS: list[dict[str, Any]] = [
 TOOL_NAMES: set[str] = {tool["name"] for tool in TOOLS}
 
 
-def ensure_adb_forward(url: str, serial: str | None = None) -> tuple[bool, str]:
-    parsed = urllib.parse.urlparse(url)
-    port = parsed.port or 8765
-    cmd = ["adb"]
-    if serial:
-        cmd.extend(["-s", serial])
-    cmd.extend(["forward", f"tcp:{port}", f"tcp:{port}"])
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, str(exc)
-    return proc.returncode == 0, (proc.stdout or proc.stderr).strip()
+def ensure_adb_forward(
+    url: str,
+    serial: str | None = None,
+    device_port: int = DEVICE_PORT,
+) -> tuple[bool, str]:
+    parsed = client.urllib.parse.urlparse(url)
+    host_port = parsed.port or client.DEFAULT_HOST_PORT
+    return client.setup_adb_forward(host_port=host_port, device_port=device_port, serial=serial)
 
 
 def forward_to_device(
@@ -434,93 +496,89 @@ def forward_to_device(
     auth_token: str | None = None,
     auto_adb_forward: bool | None = None,
     serial: str | None = None,
+    device_port: int = DEVICE_PORT,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
     target_url = url or CONTROL_PLANE_URL
     eff_agent_id = agent_id or AGENT_ID
-    eff_token = auth_token if auth_token is not None else AUTH_TOKEN
     eff_auto_fwd = AUTO_ADB_FORWARD if auto_adb_forward is None else auto_adb_forward
     eff_serial = serial if serial is not None else ADB_SERIAL
+    eff_token = client.resolve_auth_token(
+        explicit_token=auth_token if auth_token is not None else AUTH_TOKEN,
+        actor="ai",
+        serial=eff_serial,
+        auto_read_device=(auth_token is None and AUTH_TOKEN is None),
+    )
 
-    caller: dict[str, Any] = {"actor": "ai", "agentId": eff_agent_id}
-    if eff_token:
-        caller["authToken"] = eff_token
+    rpc_payload = client.build_rpc_request(
+        method=method,
+        params=arguments,
+        actor="ai",
+        agent_id=eff_agent_id,
+        auth_token=eff_token,
+    )
+    return client.send_http_url(
+        target_url,
+        rpc_payload,
+        auth_token=eff_token,
+        auto_forward=eff_auto_fwd,
+        device_port=device_port,
+        serial=eff_serial,
+        timeout=timeout,
+    )
 
-    rpc_payload = {
+
+def _tool_error_result(msg_id: Any, code: str, message: str) -> dict[str, Any]:
+    return {
         "jsonrpc": "2.0",
-        "id": str(uuid.uuid4())[:8],
-        "caller": caller,
-        "method": method,
-        "params": arguments,
-    }
-    headers: dict[str, str] = {
-        "Content-Type": "application/json",
-        "X-Actor": "ai",
-        "X-Agent-Id": eff_agent_id,
-    }
-    if eff_token:
-        headers["Authorization"] = f"Bearer {eff_token}"
-
-    body = json.dumps(rpc_payload).encode("utf-8")
-
-    def _call() -> dict[str, Any]:
-        req = urllib.request.Request(target_url, data=body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-
-    try:
-        return _call()
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
-            return {
-                "ok": False,
-                "error": {
-                    "code": "INTERNAL_ERROR",
-                    "message": f"HTTP {exc.code} from {target_url}: {raw}",
-                },
-            }
-    except urllib.error.URLError as exc:
-        if eff_auto_fwd:
-            ok, msg = ensure_adb_forward(target_url, serial=eff_serial)
-            if ok:
-                try:
-                    return _call()
-                except urllib.error.URLError as retry_exc:
-                    exc = retry_exc
-            else:
-                return {
-                    "ok": False,
-                    "error": {
-                        "code": "INTERNAL_ERROR",
-                        "message": (
-                            f"Unable to reach Sol:OS Bubbles control plane at {target_url} ({exc}); "
-                            f"adb forward failed: {msg}"
-                        ),
-                    },
+        "id": msg_id,
+        "result": {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps({"ok": False, "error": {"code": code, "message": message}}),
                 }
-        return {
-            "ok": False,
-            "error": {
-                "code": "INTERNAL_ERROR",
-                "message": f"Unable to reach Sol:OS Bubbles control plane at {target_url}: {exc}",
-            },
-        }
+            ],
+            "isError": True,
+        },
+    }
 
 
 def handle_message(
-    msg: dict[str, Any],
+    msg: Any,
     *,
     control_plane_url: str | None = None,
     agent_id: str | None = None,
     auth_token: str | None = None,
     auto_adb_forward: bool | None = None,
 ) -> dict[str, Any] | None:
+    if not isinstance(msg, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: JSON-RPC message must be an object."},
+        }
+
     msg_id = msg.get("id")
     method = msg.get("method")
-    params = msg.get("params") or {}
+    if not isinstance(method, str) or not method:
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32600, "message": "Invalid Request: 'method' must be a non-empty string."},
+        }
+
+    raw_params = msg.get("params")
+    if raw_params is None:
+        params: dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32602, "message": "Invalid params: 'params' must be a JSON object."},
+        }
 
     if method == "initialize":
         return {
@@ -529,7 +587,7 @@ def handle_message(
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "solos-bubbles-mcp", "version": "0.1.0"},
+                "serverInfo": {"name": "solos-bubbles-mcp", "version": "0.2.0"},
             },
         }
     if method == "notifications/initialized":
@@ -539,30 +597,23 @@ def handle_message(
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
-        tool_name = params.get("name", "")
-        arguments = params.get("arguments") or {}
+        tool_name = params.get("name")
+        if not isinstance(tool_name, str) or not tool_name:
+            return _tool_error_result(msg_id, "INVALID_ARGUMENT", "Tool call missing string 'name'.")
+        raw_arguments = params.get("arguments")
+        if raw_arguments is None:
+            arguments: dict[str, Any] = {}
+        elif isinstance(raw_arguments, dict):
+            arguments = raw_arguments
+        else:
+            return _tool_error_result(
+                msg_id,
+                "INVALID_ARGUMENT",
+                "Tool call 'arguments' must be a JSON object.",
+            )
         if tool_name not in TOOL_NAMES:
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": json.dumps(
-                                {
-                                    "ok": False,
-                                    "error": {
-                                        "code": "INVALID_ARGUMENT",
-                                        "message": f"Unknown tool: '{tool_name}'",
-                                    },
-                                }
-                            ),
-                        }
-                    ],
-                    "isError": True,
-                },
-            }
+            return _tool_error_result(msg_id, "INVALID_ARGUMENT", f"Unknown tool: '{tool_name}'")
+
         device_resp = forward_to_device(
             tool_name,
             arguments,
@@ -602,7 +653,17 @@ def main() -> int:
             sys.stdout.write(json.dumps(err) + "\n")
             sys.stdout.flush()
             continue
-        resp = handle_message(msg)
+
+        try:
+            resp = handle_message(msg)
+        except Exception as exc:  # noqa: BLE001 — isolate per-request errors so server stays alive
+            req_id = msg.get("id") if isinstance(msg, dict) else None
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32603, "message": f"Internal MCP server error: {exc}"},
+            }
+
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()

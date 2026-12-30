@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://daylightcomputer.com/schemas/solos-bubbles/v1/bubbles-api.json",
   "title": "Sol:OS Bubbles System API & State Schema (v1)",
-  "description": "Formal JSON Schema for the Daylight DC-1 Sol:OS Calm Human + AI-Controllable Bubbles System. Defines BubbleState, WorkspaceSnapshot, AI Control Plane RPC/HTTP/ADB/MCP primitives, reactive events, error codes, per-agent permission levels, and the ring-buffer audit log.",
+  "description": "Formal JSON Schema for the Daylight DC-1 Sol:OS Calm Human + AI-Controllable Bubbles System. Defines BubbleState, WorkspaceSnapshot, RailLayout, PersistedWorkspaceState, AI Control Plane RPC/HTTP/ADB/MCP primitives, reactive events, error codes, per-agent permission levels, and the forward-paginated ring-buffer audit log.",
   "type": "object",
   "oneOf": [
     { "$ref": "#/$defs/RpcRequest" },
@@ -72,7 +72,13 @@
     "AgentPermissionLevel": {
       "type": "string",
       "enum": ["read_only", "stage_only", "full_control"],
-      "description": "Per-agent capability tier. read_only: get_workspace + list_available_targets only. stage_only: may stage collapsed bubbles (silent_stage/subtle_nudge) and update own status/dismiss own bubbles. full_control: may also request active_present, set_presentation, and apply_workspace_preset (still bounded by human veto & focus/input guardrails)."
+      "description": "Per-agent capability tier. read_only: get_workspace + list_available_targets + get_audit_log only. stage_only: may stage collapsed bubbles (silent_stage/subtle_nudge), update/dismiss/clear only its own ephemeral bubbles, and apply additive silent-stage presets within quota. full_control: may also mutate existing bubbles, request active_present, set_presentation, and apply destructive/expanding workspace presets (still bounded by allowedPackages, quota, human veto & focus/input guardrails)."
+    },
+    "PresetApplyMode": {
+      "type": "string",
+      "enum": ["atomic", "best_effort"],
+      "default": "atomic",
+      "description": "atomic validates all entries on a copy and rolls back completely if any entry is blocked; best_effort stages valid entries without pre-wiping if nothing succeeds and marks partial=true."
     },
     "ErrorCode": {
       "type": "string",
@@ -90,6 +96,30 @@
         "INVALID_ARGUMENT",
         "INTERNAL_ERROR"
       ]
+    },
+    "EnvironmentState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["focusMode", "stylusActive", "typingActive", "orientation", "railState"],
+      "properties": {
+        "foregroundApp": {
+          "oneOf": [
+            { "$ref": "#/$defs/ForegroundAppMetadata" },
+            { "type": "null" }
+          ]
+        },
+        "focusMode": { "$ref": "#/$defs/FocusMode" },
+        "stylusActive": { "type": "boolean" },
+        "typingActive": { "type": "boolean" },
+        "orientation": { "$ref": "#/$defs/Orientation" },
+        "railState": { "$ref": "#/$defs/RailState" },
+        "viewport": {
+          "oneOf": [
+            { "$ref": "#/$defs/ViewportMetrics" },
+            { "type": "null" }
+          ]
+        }
+      }
     },
     "LinkTarget": {
       "type": "object",
@@ -134,6 +164,12 @@
           "type": ["integer", "null"],
           "minimum": 1,
           "description": "Estimated reading time in minutes extracted during background preload."
+        },
+        "redirectAliasKeys": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Additional canonical URL keys recorded from redirects so deduplication and veto memory match both original and redirected URLs."
         }
       }
     },
@@ -381,6 +417,12 @@
           "default": true,
           "description": "True when the bubble's floating Activity surface is stopped/detached to guarantee near-zero idle overhead."
         },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Monotonic per-bubble incarnation/transition generation used to correlate async Android launch/hibernation work."
+        },
         "createdAtEpochMs": {
           "type": "integer",
           "minimum": 0
@@ -426,7 +468,6 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "foregroundApp",
         "dockedBubbles",
         "activeBubbles",
         "overflowBubbles",
@@ -472,8 +513,108 @@
         },
         "orientation": { "$ref": "#/$defs/Orientation" },
         "railState": { "$ref": "#/$defs/RailState" },
-        "viewport": { "$ref": "#/$defs/ViewportMetrics" },
+        "viewport": {
+          "oneOf": [
+            { "$ref": "#/$defs/ViewportMetrics" },
+            { "type": "null" }
+          ]
+        },
         "timestampEpochMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "RailLayout": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["visible", "overflow", "hiddenCount", "maxVisibleSlots"],
+      "properties": {
+        "visible": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BubbleState" }
+        },
+        "overflow": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BubbleState" }
+        },
+        "hiddenCount": { "type": "integer", "minimum": 0 },
+        "maxVisibleSlots": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "AgentWorkspaceView": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["snapshot", "strictPrivacyApplied", "railLayout"],
+      "properties": {
+        "snapshot": { "$ref": "#/$defs/WorkspaceSnapshot" },
+        "strictPrivacyApplied": { "type": "boolean" },
+        "railLayout": { "$ref": "#/$defs/RailLayout" }
+      }
+    },
+    "WorkspacePreferences": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["defaultAutonomyTier", "strictPrivacy", "railAnchorEdge", "autoTuckRail", "highContrast"],
+      "properties": {
+        "defaultAutonomyTier": { "$ref": "#/$defs/AutonomyTier" },
+        "globalAutonomyCap": {
+          "oneOf": [
+            { "$ref": "#/$defs/AutonomyTier" },
+            { "type": "null" }
+          ]
+        },
+        "strictPrivacy": { "type": "boolean" },
+        "railAnchorEdge": { "$ref": "#/$defs/AnchorEdge" },
+        "autoTuckRail": { "type": "boolean" },
+        "highContrast": { "type": "boolean" }
+      }
+    },
+    "PersistedWorkspaceState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "persistentBubbles",
+        "agentProfiles",
+        "vetoMemoryByTarget",
+        "focusMode",
+        "defaultAutonomyTier",
+        "strictPrivacy",
+        "railAnchorEdge",
+        "autoTuckRail",
+        "highContrast",
+        "auditEntries",
+        "savedAtEpochMs"
+      ],
+      "properties": {
+        "schemaVersion": { "type": "integer", "minimum": 1 },
+        "persistentBubbles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BubbleState" }
+        },
+        "agentProfiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AgentPermissionProfile" }
+        },
+        "vetoMemoryByTarget": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/DismissalMemory" }
+        },
+        "focusMode": { "$ref": "#/$defs/FocusMode" },
+        "defaultAutonomyTier": { "$ref": "#/$defs/AutonomyTier" },
+        "globalAutonomyCap": {
+          "oneOf": [
+            { "$ref": "#/$defs/AutonomyTier" },
+            { "type": "null" }
+          ]
+        },
+        "strictPrivacy": { "type": "boolean" },
+        "railAnchorEdge": { "$ref": "#/$defs/AnchorEdge" },
+        "autoTuckRail": { "type": "boolean" },
+        "highContrast": { "type": "boolean" },
+        "auditEntries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AuditLogEntry" }
+        },
+        "savedAtEpochMs": { "type": "integer", "minimum": 0 }
       }
     },
     "AvailableTarget": {
@@ -566,6 +707,45 @@
         "latencyMs": { "type": ["integer", "null"], "minimum": 0 }
       }
     },
+    "AuditPage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["entries", "nextCursor", "hasMore", "totalRetained"],
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AuditLogEntry" }
+        },
+        "oldestAvailableSeq": { "type": ["integer", "null"], "minimum": 1 },
+        "nextCursor": { "type": "integer", "minimum": 0 },
+        "hasMore": { "type": "boolean" },
+        "totalRetained": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "PresetBlockedEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["targetKey", "errorCode"],
+      "properties": {
+        "targetKey": { "type": "string" },
+        "errorCode": { "$ref": "#/$defs/ErrorCode" },
+        "reason": { "type": ["string", "null"] },
+        "retryAfterMs": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "PresetApplyResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["presetName", "staged", "downgraded", "blocked", "clearedCount", "partial"],
+      "properties": {
+        "presetName": { "type": "string" },
+        "staged": { "type": "array", "items": { "$ref": "#/$defs/BubbleState" } },
+        "downgraded": { "type": "array", "items": { "$ref": "#/$defs/BubbleState" } },
+        "blocked": { "type": "array", "items": { "$ref": "#/$defs/PresetBlockedEntry" } },
+        "clearedCount": { "type": "integer", "minimum": 0 },
+        "partial": { "type": "boolean" }
+      }
+    },
     "WorkspacePresetEntry": {
       "type": "object",
       "additionalProperties": false,
@@ -577,6 +757,8 @@
         "presentation": { "$ref": "#/$defs/PresentationMode" },
         "geometry": { "$ref": "#/$defs/BubbleGeometry" },
         "pinPolicy": { "$ref": "#/$defs/PinPolicy" },
+        "stableKey": { "type": ["string", "null"] },
+        "id": { "type": ["string", "null"] },
         "microToolSpec": {
           "oneOf": [
             { "$ref": "#/$defs/MicroToolSpec" },
@@ -623,7 +805,10 @@
             "bubbles.dismiss",
             "bubbles.clear_ai_staged",
             "bubbles.apply_workspace_preset",
-            "bubbles.get_audit_log"
+            "bubbles.get_audit_log",
+            "bubbles.set_focus_mode",
+            "bubbles.set_agent_permission",
+            "bubbles.update_link_state"
           ]
         },
         "params": {
@@ -678,6 +863,18 @@
         {
           "if": { "properties": { "method": { "const": "bubbles.get_audit_log" } } },
           "then": { "properties": { "params": { "$ref": "#/$defs/ParamsGetAuditLog" } } }
+        },
+        {
+          "if": { "properties": { "method": { "const": "bubbles.set_focus_mode" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/ParamsSetFocusMode" } } }
+        },
+        {
+          "if": { "properties": { "method": { "const": "bubbles.set_agent_permission" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/ParamsSetAgentPermission" } } }
+        },
+        {
+          "if": { "properties": { "method": { "const": "bubbles.update_link_state" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/ParamsUpdateLinkState" } } }
         }
       ]
     },
@@ -706,6 +903,7 @@
       "additionalProperties": false,
       "required": ["packageName"],
       "properties": {
+        "id": { "type": ["string", "null"] },
         "packageName": { "type": "string", "minLength": 1 },
         "component": { "type": ["string", "null"] },
         "intentUri": { "type": ["string", "null"] },
@@ -728,6 +926,7 @@
         "conversationKey": { "type": ["string", "null"] },
         "intentUri": { "type": ["string", "null"] },
         "contactName": { "type": ["string", "null"], "maxLength": 48 },
+        "label": { "type": ["string", "null"], "maxLength": 48 },
         "presentation": { "$ref": "#/$defs/PresentationMode", "default": "collapsed_dock" },
         "autonomyTier": { "$ref": "#/$defs/AutonomyTier", "default": "silent_stage" },
         "pinPolicy": { "$ref": "#/$defs/PinPolicy", "default": "ephemeral" },
@@ -750,7 +949,9 @@
           "default": true,
           "description": "Render in calm Sol:OS Monochrome Reader Mode by default."
         },
+        "label": { "type": ["string", "null"], "maxLength": 48 },
         "title": { "type": ["string", "null"], "maxLength": 160 },
+        "domain": { "type": ["string", "null"], "maxLength": 128 },
         "presentation": { "$ref": "#/$defs/PresentationMode", "default": "collapsed_dock" },
         "anchorEdge": { "$ref": "#/$defs/AnchorEdge" },
         "autonomyTier": { "$ref": "#/$defs/AutonomyTier", "default": "silent_stage" },
@@ -798,6 +999,8 @@
         "statusGlyph": { "$ref": "#/$defs/StatusGlyph" },
         "unreadCount": { "type": ["integer", "null"], "minimum": 0 },
         "shortCaption": { "type": ["string", "null"], "maxLength": 96 },
+        "clearCaption": { "type": "boolean", "default": false },
+        "reason": { "type": ["string", "null"], "maxLength": 160 },
         "microToolSpec": {
           "oneOf": [
             { "$ref": "#/$defs/MicroToolSpec" },
@@ -836,15 +1039,17 @@
     "ParamsApplyWorkspacePreset": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["presetName", "bubbles"],
+      "required": ["presetName"],
       "properties": {
         "presetName": { "type": "string", "minLength": 1, "maxLength": 48 },
         "replaceExistingEphemeral": { "type": "boolean", "default": true },
         "autonomyTier": { "$ref": "#/$defs/AutonomyTier", "default": "silent_stage" },
+        "mode": { "$ref": "#/$defs/PresetApplyMode", "default": "atomic" },
         "bubbles": {
           "type": "array",
           "maxItems": 8,
-          "items": { "$ref": "#/$defs/WorkspacePresetEntry" }
+          "items": { "$ref": "#/$defs/WorkspacePresetEntry" },
+          "description": "Optional when presetName matches a built-in WorkspacePresetCatalog entry (Research, Review, Focus)."
         },
         "reason": { "type": ["string", "null"], "maxLength": 160 }
       }
@@ -854,7 +1059,49 @@
       "additionalProperties": false,
       "properties": {
         "sinceSeq": { "type": "integer", "minimum": 0, "default": 0 },
-        "limit": { "type": "integer", "minimum": 1, "maximum": 256, "default": 50 }
+        "afterSeq": { "type": "integer", "minimum": 0, "default": 0 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 256, "default": 50 },
+        "paginated": { "type": "boolean", "default": false }
+      }
+    },
+    "ParamsSetFocusMode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["focusMode"],
+      "properties": {
+        "focusMode": { "$ref": "#/$defs/FocusMode" },
+        "reason": { "type": ["string", "null"], "maxLength": 160 }
+      }
+    },
+    "ParamsSetAgentPermission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agentId", "permissionLevel"],
+      "properties": {
+        "agentId": { "type": "string", "minLength": 1 },
+        "displayName": { "type": ["string", "null"] },
+        "permissionLevel": { "$ref": "#/$defs/AgentPermissionLevel" },
+        "allowedPackages": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "maxStagedBubbles": { "type": "integer", "minimum": 0, "maximum": 10, "default": 3 },
+        "allowActivePresent": { "type": "boolean", "default": false }
+      }
+    },
+    "ParamsUpdateLinkState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bubbleId", "loadState"],
+      "properties": {
+        "bubbleId": { "type": "string", "minLength": 1 },
+        "loadState": { "$ref": "#/$defs/LinkLoadState" },
+        "loadProgress": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+        "title": { "type": ["string", "null"], "maxLength": 160 },
+        "domain": { "type": ["string", "null"], "maxLength": 128 },
+        "finalUrl": { "type": ["string", "null"], "format": "uri" },
+        "readingTimeMin": { "type": ["integer", "null"], "minimum": 1 },
+        "readerMode": { "type": ["boolean", "null"] }
       }
     },
     "RpcWarning": {

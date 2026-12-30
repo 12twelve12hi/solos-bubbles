@@ -1,8 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Sol:OS Bubbles</string>
+    <string name="console_title">Bubbles</string>
+    <string name="console_subtitle">Calm floating workspace for LivePaper</string>
     <string name="link_intercept_label">Open as Link Bubble</string>
     <string name="notification_listener_label">Sol:OS Bubbles Conversation Listener</string>
     <string name="accessibility_service_label">Sol:OS Bubbles Workspace Observer</string>
     <string name="accessibility_service_description">Observes privacy-filtered foreground app switches and active typing/focus context for the calm Sol:OS Bubble Rail. Never intercepts key events or touch exploration.</string>
+    <string name="action_start_rail">Start Rail</string>
+    <string name="action_stop_rail">Stop Rail</string>
+    <string name="high_contrast_label">High contrast</string>
+    <string name="privacy_filter_title">Strict Privacy (Metadata Only)</string>
+    <string name="privacy_filter_desc">Keeps private Scratchpad notes, Quick Captures, and conversation message previews out of AI workspace snapshots. Agents only see bubble titles, types, and metadata.</string>
 </resources>

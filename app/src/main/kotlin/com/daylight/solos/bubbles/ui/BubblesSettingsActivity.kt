@@ -9,6 +9,8 @@ import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,6 +32,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.HorizontalDivider
@@ -45,8 +49,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -58,6 +70,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.daylight.solos.bubbles.core.audit.AuditLogEntry
 import com.daylight.solos.bubbles.core.audit.AuditOutcome
+import com.daylight.solos.bubbles.core.audit.AuditRingBuffer
 import com.daylight.solos.bubbles.core.engine.BubbleStateEngine
 import com.daylight.solos.bubbles.core.model.ActorKind
 import com.daylight.solos.bubbles.core.model.AgentPermissionLevel
@@ -79,10 +92,11 @@ import com.daylight.solos.bubbles.core.model.MonochromeIcon
 import com.daylight.solos.bubbles.core.model.MonochromeIconKind
 import com.daylight.solos.bubbles.core.model.PinPolicy
 import com.daylight.solos.bubbles.core.model.PresentationMode
-import com.daylight.solos.bubbles.core.model.PresetBubbleSpec
 import com.daylight.solos.bubbles.core.model.RailState
 import com.daylight.solos.bubbles.core.model.StatusGlyph
+import com.daylight.solos.bubbles.core.model.WorkspacePresetCatalog
 import com.daylight.solos.bubbles.core.model.WorkspaceSnapshot
+import com.daylight.solos.bubbles.core.model.computeRailLayout
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -90,10 +104,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+private val FallbackHighContrastFlow = MutableStateFlow(false)
+private val FallbackRailOccupiedWidthDpFlow = MutableStateFlow(0)
+
 /**
  * Clean decoupling seam between `BubblesSettingsActivity` (UI) and `BubblesControlPlaneService` /
- * `BubblesRuntime` (controlplane). `@controlplane-dev` sets `BubblesUiRegistry.host` on startup;
- * if unset, `BubblesSettingsActivity` falls back cleanly to `DefaultBubblesConsoleHost`.
+ * `WorkspaceRepository` (controlplane). Every newly added property/callback carries a safe default
+ * implementation so downstream hosts compile and wire smoothly.
  */
 interface BubblesConsoleHost {
     val engine: BubbleStateEngine
@@ -102,6 +119,10 @@ interface BubblesConsoleHost {
     val autoTuckEnabled: StateFlow<Boolean>
     val defaultAutonomyTier: StateFlow<AutonomyTier>
     val privacyFilterEnabled: StateFlow<Boolean>
+    val highContrastEnabled: StateFlow<Boolean>
+        get() = FallbackHighContrastFlow
+    val railOccupiedWidthDp: StateFlow<Int>
+        get() = FallbackRailOccupiedWidthDpFlow
 
     fun startOverlay()
     fun stopOverlay()
@@ -109,8 +130,16 @@ interface BubblesConsoleHost {
     fun setAutoTuckEnabled(enabled: Boolean)
     fun setDefaultAutonomyTier(tier: AutonomyTier)
     fun setPrivacyFilterEnabled(enabled: Boolean)
+    fun setHighContrastEnabled(enabled: Boolean) {
+        engine.setHighContrast(enabled)
+        FallbackHighContrastFlow.value = enabled
+    }
     fun onLinkBubbleStaged(bubbleId: String, url: String, readerMode: Boolean) {}
     fun onAppBubbleExpandRequested(bubbleId: String) {}
+    fun onOpenExternalBrowser(bubbleId: String, url: String): Boolean = false
+    fun saveLocalScratchpadNote(bubbleId: String, text: String): Boolean = false
+    fun loadLocalScratchpadNote(bubbleId: String): String? = null
+    fun clearLocalScratchpadNote(bubbleId: String): Boolean = false
 }
 
 object BubblesUiRegistry {
@@ -137,9 +166,7 @@ object BubblesUiRegistry {
 }
 
 /**
- * Standalone fallback host backed by a real `BubbleStateEngine` and explicit service intents
- * (`ACTION_START_OVERLAY` / `ACTION_STOP_OVERLAY` / `ACTION_STAGE_LINK`) so the companion console
- * works immediately out of the box even before `BubblesRuntime` registers a shared host.
+ * Standalone fallback host backed by a real `BubbleStateEngine` and explicit service intents.
  */
 class DefaultBubblesConsoleHost(
     private val appContext: Context,
@@ -147,17 +174,8 @@ class DefaultBubblesConsoleHost(
     override val engine: BubbleStateEngine = BubbleStateEngine().apply {
         registerAgentProfile(
             AgentPermissionProfile(
-                agentId = "daylight-assistant",
-                displayName = "Daylight Assistant",
-                permissionLevel = AgentPermissionLevel.STAGE_ONLY,
-                maxStagedBubbles = 3,
-                allowActivePresent = false,
-            ),
-        )
-        registerAgentProfile(
-            AgentPermissionProfile(
-                agentId = "research-ai",
-                displayName = "Research AI",
+                agentId = "research-assistant",
+                displayName = "Research Assistant",
                 permissionLevel = AgentPermissionLevel.STAGE_ONLY,
                 maxStagedBubbles = 4,
                 allowActivePresent = false,
@@ -165,8 +183,17 @@ class DefaultBubblesConsoleHost(
         )
         registerAgentProfile(
             AgentPermissionProfile(
-                agentId = "claude-agent",
-                displayName = "Claude MCP Agent",
+                agentId = "inbox-triage",
+                displayName = "Inbox Triage",
+                permissionLevel = AgentPermissionLevel.STAGE_ONLY,
+                maxStagedBubbles = 3,
+                allowActivePresent = false,
+            ),
+        )
+        registerAgentProfile(
+            AgentPermissionProfile(
+                agentId = "focus-guardian",
+                displayName = "Focus Guardian",
                 permissionLevel = AgentPermissionLevel.FULL_CONTROL,
                 maxStagedBubbles = 5,
                 allowActivePresent = true,
@@ -178,17 +205,25 @@ class DefaultBubblesConsoleHost(
     private val _isOverlayRunning = MutableStateFlow(false)
     override val isOverlayRunning: StateFlow<Boolean> = _isOverlayRunning.asStateFlow()
 
-    private val _railAnchorEdge = MutableStateFlow(AnchorEdge.RIGHT)
+    private val _railAnchorEdge = MutableStateFlow(engine.getPreferences().railAnchorEdge)
     override val railAnchorEdge: StateFlow<AnchorEdge> = _railAnchorEdge.asStateFlow()
 
-    private val _autoTuckEnabled = MutableStateFlow(true)
+    private val _autoTuckEnabled = MutableStateFlow(engine.getPreferences().autoTuckRail)
     override val autoTuckEnabled: StateFlow<Boolean> = _autoTuckEnabled.asStateFlow()
 
-    private val _defaultAutonomyTier = MutableStateFlow(AutonomyTier.SILENT_STAGE)
+    private val _defaultAutonomyTier = MutableStateFlow(engine.getDefaultAutonomyTier())
     override val defaultAutonomyTier: StateFlow<AutonomyTier> = _defaultAutonomyTier.asStateFlow()
 
-    private val _privacyFilterEnabled = MutableStateFlow(true)
+    private val _privacyFilterEnabled = MutableStateFlow(engine.isStrictPrivacy())
     override val privacyFilterEnabled: StateFlow<Boolean> = _privacyFilterEnabled.asStateFlow()
+
+    private val _highContrastEnabled = MutableStateFlow(engine.getPreferences().highContrast)
+    override val highContrastEnabled: StateFlow<Boolean> = _highContrastEnabled.asStateFlow()
+
+    private val _railOccupiedWidthDp = MutableStateFlow(0)
+    override val railOccupiedWidthDp: StateFlow<Int> = _railOccupiedWidthDp.asStateFlow()
+
+    private val localNotes = mutableMapOf<String, String>()
 
     override fun startOverlay() {
         _isOverlayRunning.value = true
@@ -203,10 +238,12 @@ class DefaultBubblesConsoleHost(
     }
 
     override fun setRailAnchorEdge(edge: AnchorEdge) {
+        engine.setRailAnchorEdge(edge)
         _railAnchorEdge.value = edge
     }
 
     override fun setAutoTuckEnabled(enabled: Boolean) {
+        engine.setAutoTuckRail(enabled)
         _autoTuckEnabled.value = enabled
         if (enabled && engine.snapshot().focusMode != FocusMode.OFF) {
             engine.setRailState(RailState.AUTO_TUCKED_TAB)
@@ -214,11 +251,30 @@ class DefaultBubblesConsoleHost(
     }
 
     override fun setDefaultAutonomyTier(tier: AutonomyTier) {
+        engine.setDefaultAutonomyTier(tier, ActorKind.HUMAN)
         _defaultAutonomyTier.value = tier
     }
 
     override fun setPrivacyFilterEnabled(enabled: Boolean) {
+        engine.setStrictPrivacy(enabled)
         _privacyFilterEnabled.value = enabled
+    }
+
+    override fun setHighContrastEnabled(enabled: Boolean) {
+        engine.setHighContrast(enabled)
+        _highContrastEnabled.value = enabled
+    }
+
+    override fun saveLocalScratchpadNote(bubbleId: String, text: String): Boolean {
+        localNotes[bubbleId] = text
+        return true
+    }
+
+    override fun loadLocalScratchpadNote(bubbleId: String): String? = localNotes[bubbleId]
+
+    override fun clearLocalScratchpadNote(bubbleId: String): Boolean {
+        localNotes.remove(bubbleId)
+        return true
     }
 
     override fun onLinkBubbleStaged(bubbleId: String, url: String, readerMode: Boolean) {
@@ -234,7 +290,7 @@ class DefaultBubblesConsoleHost(
             try {
                 appContext.startService(intent)
             } catch (_: Exception) {
-                // Service not yet running or unavailable in unit test environment
+                // Ignored in sandbox
             }
         }
     }
@@ -253,7 +309,7 @@ class DefaultBubblesConsoleHost(
             try {
                 appContext.startService(intent)
             } catch (_: Exception) {
-                // Ignored when service cannot start in test sandbox
+                // Ignored in sandbox
             }
         }
     }
@@ -268,10 +324,17 @@ class DefaultBubblesConsoleHost(
 
 private enum class ConsoleTab(val title: String) {
     WORKSPACE("Workspace"),
-    LAUNCH("Launch"),
+    LAUNCH("Add"),
     CO_AGENCY("Co-Agency"),
-    AUDIT("Audit Log"),
-    SETUP("DC-1 Setup"),
+    AUDIT("Activity"),
+    SETUP("Settings"),
+}
+
+private enum class SolButtonVariant {
+    PRIMARY,
+    SELECTED,
+    SECONDARY,
+    DESTRUCTIVE_OUTLINE,
 }
 
 private data class Dc1SetupStatus(
@@ -289,7 +352,14 @@ private data class LaunchableAppEntry(
 
 /**
  * Sol:OS Companion Console & Control Center Activity for Daylight DC-1.
- * Pure monochrome Jetpack Compose UI (zero color, zero shadow, >=48dp touch targets).
+ *
+ * Refactored for Calm UX on LivePaper:
+ * - Animated 76dp clearance on the active rail edge whenever the overlay rail is expanded.
+ * - Live Bubbles First: active & saved bubbles right at the top in human language; Diagnostics collapsed.
+ * - Shared `WorkspacePresetCatalog` (Research, Review, Focus) with zero divergent UI presets.
+ * - Persisted High Contrast, Default Autonomy Tier, and Strict Privacy wired system-wide.
+ * - Distinct button hierarchy (`PRIMARY`, `SELECTED`, `SECONDARY`, `DESTRUCTIVE_OUTLINE`) and underline tabs.
+ * - Human-first Activity / Audit Log filtering all retained entries before display, with distinct badges.
  */
 class BubblesSettingsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -298,12 +368,12 @@ class BubblesSettingsActivity : ComponentActivity() {
             val registeredHost by BubblesUiRegistry.hostFlow.collectAsState()
             val fallbackHost = remember { BubblesUiRegistry.resolveHost(this) }
             val activeHost = registeredHost ?: fallbackHost
-            var highContrast by remember { mutableStateOf(false) }
+            val highContrast by activeHost.highContrastEnabled.collectAsState()
             SolMonochromeTheme(highContrast = highContrast) {
                 BubblesConsoleScreen(
                     host = activeHost,
                     highContrast = highContrast,
-                    onToggleHighContrast = { highContrast = !highContrast },
+                    onToggleHighContrast = { activeHost.setHighContrastEnabled(!highContrast) },
                 )
             }
         }
@@ -326,6 +396,7 @@ private fun BubblesConsoleScreen(
     val autoTuck by host.autoTuckEnabled.collectAsState()
     val defaultTier by host.defaultAutonomyTier.collectAsState()
     val privacyFilter by host.privacyFilterEnabled.collectAsState()
+    val railOccupiedDp by host.railOccupiedWidthDp.collectAsState()
 
     var selectedTab by remember { mutableStateOf(ConsoleTab.WORKSPACE) }
     var refreshTick by remember { mutableIntStateOf(0) }
@@ -343,17 +414,37 @@ private fun BubblesConsoleScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val allBubbles = snapshot.activeBubbles + snapshot.dockedBubbles + snapshot.overflowBubbles
-    val aiCount = allBubbles.count { it.origin.actor == ActorKind.AI }
+    val railLayout = remember(snapshot) { computeRailLayout(snapshot, maxVisibleSlots = 5) }
+    val allBubbles = remember(railLayout) { railLayout.visible + railLayout.overflow }
+    val unpinnedAiCount = remember(allBubbles) {
+        allBubbles.count { it.origin.actor == ActorKind.AI && it.pinPolicy == PinPolicy.EPHEMERAL }
+    }
+
+    // Reserve 76dp on the active rail edge whenever the overlay rail is active so it NEVER covers Console controls
+    val activeEdgeReserveDp = when {
+        !overlayRunning || snapshot.railState == RailState.HIDDEN -> 20.dp
+        snapshot.railState == RailState.AUTO_TUCKED_TAB -> 28.dp
+        else -> maxOf(76, railOccupiedDp + 10).dp
+    }
+    val startPadding by animateDpAsState(
+        targetValue = if (anchorEdge == AnchorEdge.LEFT) activeEdgeReserveDp else 20.dp,
+        animationSpec = tween(durationMillis = 160),
+        label = "railStartClearance",
+    )
+    val endPadding by animateDpAsState(
+        targetValue = if (anchorEdge == AnchorEdge.RIGHT) activeEdgeReserveDp else 20.dp,
+        animationSpec = tween(durationMillis = 160),
+        label = "railEndClearance",
+    )
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(tokens.ground)
-            .padding(horizontal = 20.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(start = startPadding, end = endPadding, top = 16.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // Top Header Bar
+        // Compact Calm Top Header
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -361,50 +452,50 @@ private fun BubblesConsoleScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Sol:OS Bubbles",
+                    text = "Bubbles",
                     color = tokens.maxInk,
                     fontSize = 26.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
+                val summaryLine = buildString {
+                    append("${snapshot.activeBubbles.size} open · ${allBubbles.size} total")
+                    if (snapshot.focusMode != FocusMode.OFF) {
+                        append(" · ${humanFocusLabel(snapshot.focusMode)} focus")
+                    }
+                }
                 Text(
-                    text = "DC-1 LivePaper · Human + AI Co-Agency Console",
+                    text = summaryLine,
                     color = tokens.secondaryInk,
                     fontSize = 13.sp,
                     fontFamily = FontFamily.Monospace,
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SolButton(
-                    label = if (highContrast) "HC: ON" else "HC: OFF",
-                    inverted = highContrast,
-                    onClick = onToggleHighContrast,
-                )
-                SolButton(
-                    label = if (overlayRunning) "Stop Rail" else "Start Rail",
-                    inverted = !overlayRunning,
-                    onClick = {
-                        if (overlayRunning) {
-                            host.stopOverlay()
-                            statusBanner = "Bubble Rail overlay stopped."
+            SolButton(
+                label = if (overlayRunning) "Stop Rail" else "Start Rail",
+                variant = if (overlayRunning) SolButtonVariant.SECONDARY else SolButtonVariant.PRIMARY,
+                onClick = {
+                    if (overlayRunning) {
+                        host.stopOverlay()
+                        statusBanner = "Bubble Rail stopped."
+                    } else {
+                        host.startOverlay()
+                        statusBanner = if (setupStatus.overlayGranted) {
+                            "Bubble Rail started."
                         } else {
-                            host.startOverlay()
-                            statusBanner = if (setupStatus.overlayGranted) {
-                                "Bubble Rail overlay started."
-                            } else {
-                                "Rail start requested — grant Overlay permission in DC-1 Setup."
-                            }
+                            "Grant Overlay permission in Settings to show the rail."
                         }
-                        refreshTick++
-                    },
-                )
-            }
+                    }
+                    refreshTick++
+                },
+            )
         }
 
-        // Transient calm monochrome feedback banner
+        // Transient calm monochrome feedback banner with polite live-region semantics
         statusBanner?.let { msg ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .semantics { liveRegion = LiveRegionMode.Polite }
                     .background(tokens.surface, RoundedCornerShape(8.dp))
                     .border(1.dp, tokens.strongBorder, RoundedCornerShape(8.dp))
                     .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -414,38 +505,42 @@ private fun BubblesConsoleScreen(
                 Text(
                     text = msg,
                     color = tokens.primaryInk,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
+                    fontSize = 13.sp,
                     modifier = Modifier.weight(1f),
                 )
-                Text(
-                    text = "✕",
-                    color = tokens.primaryInk,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
+                Box(
                     modifier = Modifier
-                        .clickable { statusBanner = null }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                )
+                        .heightIn(min = 48.dp)
+                        .clickable(role = Role.Button) { statusBanner = null }
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "✕",
+                        color = tokens.primaryInk,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
             }
         }
 
-        // Tab Navigation Strip (>=48dp touch height)
+        // Clean Underline Tab Navigation Strip (>=48dp touch height; visually distinct from buttons)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             ConsoleTab.entries.forEach { tab ->
                 val badge = when (tab) {
-                    ConsoleTab.WORKSPACE -> " (${allBubbles.size})"
-                    ConsoleTab.SETUP -> if (setupStatus.overlayGranted && setupStatus.freeformEnabled) " ✓" else " !"
+                    ConsoleTab.WORKSPACE -> if (allBubbles.isNotEmpty()) " (${allBubbles.size})" else ""
+                    ConsoleTab.SETUP -> if (!setupStatus.overlayGranted) " !" else ""
                     else -> ""
                 }
-                SolButton(
+                SolUnderlineTab(
                     label = "${tab.title}$badge",
-                    inverted = selectedTab == tab,
+                    selected = selectedTab == tab,
                     onClick = {
                         selectedTab = tab
                         refreshTick++
@@ -461,43 +556,52 @@ private fun BubblesConsoleScreen(
             when (selectedTab) {
                 ConsoleTab.WORKSPACE -> WorkspaceDashboardTab(
                     snapshot = snapshot,
+                    allBubbles = allBubbles,
                     overlayRunning = overlayRunning,
                     anchorEdge = anchorEdge,
                     autoTuck = autoTuck,
-                    aiCount = aiCount,
+                    unpinnedAiCount = unpinnedAiCount,
                     onFocusModeSelected = { mode ->
                         host.engine.setFocusMode(mode)
-                        statusBanner = "Focus Mode set to ${mode.name}."
+                        statusBanner = if (mode == FocusMode.OFF) {
+                            "Focus mode turned off."
+                        } else {
+                            "${humanFocusLabel(mode)} focus on — AI suggestions stay quiet."
+                        }
                         refreshTick++
                     },
                     onAnchorEdgeSelected = { edge ->
                         host.setRailAnchorEdge(edge)
-                        statusBanner = "Rail docked to ${edge.name.lowercase()} bezel."
+                        statusBanner = "Rail moved to ${edge.name.lowercase()} edge."
                     },
                     onToggleAutoTuck = {
                         host.setAutoTuckEnabled(!autoTuck)
                     },
                     onClearAi = {
                         val cleared = host.engine.clearAiStaged(includePinned = false)
-                        statusBanner = "Cleared $cleared ephemeral AI bubble(s)."
+                        statusBanner = "Cleared $cleared unpinned AI suggestion(s)."
                         refreshTick++
                     },
                     onExpandBubble = { bubble, mode ->
+                        // Single expansion path: respects requested presentation (Float or Side Sheet) without override!
                         host.engine.setPresentation(bubble.id, mode, actor = ActorKind.HUMAN)
-                        if (bubble.kind == BubbleKind.APP) {
-                            host.onAppBubbleExpandRequested(bubble.id)
-                        }
                         refreshTick++
                     },
                     onCollapseBubble = { bubble ->
                         host.engine.setPresentation(bubble.id, PresentationMode.COLLAPSED_DOCK, actor = ActorKind.HUMAN)
                         refreshTick++
                     },
-                    onDismissBubble = { bubble ->
-                        host.engine.dismissBubble(bubble.id, actor = ActorKind.HUMAN, reason = "Dismissed in Console")
-                        statusBanner = "Dismissed '${bubble.label}' (veto recorded for AI)."
+                    onTogglePinBubble = { bubble ->
+                        val next = if (bubble.pinPolicy == PinPolicy.EPHEMERAL) PinPolicy.SESSION_PINNED else PinPolicy.EPHEMERAL
+                        host.engine.updatePinPolicy(bubble.id, next, actor = ActorKind.HUMAN)
                         refreshTick++
                     },
+                    onDismissBubble = { bubble ->
+                        host.engine.dismissBubble(bubble.id, actor = ActorKind.HUMAN, reason = "Dismissed in Console")
+                        statusBanner = "Dismissed \"${bubble.label}\"."
+                        refreshTick++
+                    },
+                    onGoToAdd = { selectedTab = ConsoleTab.LAUNCH },
                 )
 
                 ConsoleTab.LAUNCH -> QuickLaunchTab(
@@ -513,6 +617,7 @@ private fun BubblesConsoleScreen(
                     host = host,
                     defaultTier = defaultTier,
                     privacyFilter = privacyFilter,
+                    currentFocusMode = snapshot.focusMode,
                     refreshKey = refreshTick,
                     snapshotTimestamp = snapshot.timestampEpochMs,
                     onRefresh = { refreshTick++ },
@@ -529,11 +634,22 @@ private fun BubblesConsoleScreen(
                     onRefresh = { refreshTick++ },
                 )
 
-                ConsoleTab.SETUP -> Dc1SetupChecklistTab(
+                ConsoleTab.SETUP -> SettingsAndSetupTab(
                     status = setupStatus,
+                    anchorEdge = anchorEdge,
+                    autoTuck = autoTuck,
+                    highContrast = highContrast,
+                    onAnchorEdgeSelected = { edge ->
+                        host.setRailAnchorEdge(edge)
+                        statusBanner = "Rail moved to ${edge.name.lowercase()} edge."
+                    },
+                    onToggleAutoTuck = {
+                        host.setAutoTuckEnabled(!autoTuck)
+                    },
+                    onToggleHighContrast = onToggleHighContrast,
                     onRefresh = {
                         setupStatus = readDc1SetupStatus(context)
-                        statusBanner = "Refreshed DC-1 permissions & freeform status."
+                        statusBanner = "Refreshed DC-1 readiness checks."
                     },
                 )
             }
@@ -545,190 +661,222 @@ private fun BubblesConsoleScreen(
 @Composable
 private fun WorkspaceDashboardTab(
     snapshot: WorkspaceSnapshot,
+    allBubbles: List<BubbleState>,
     overlayRunning: Boolean,
     anchorEdge: AnchorEdge,
     autoTuck: Boolean,
-    aiCount: Int,
+    unpinnedAiCount: Int,
     onFocusModeSelected: (FocusMode) -> Unit,
     onAnchorEdgeSelected: (AnchorEdge) -> Unit,
     onToggleAutoTuck: () -> Unit,
     onClearAi: () -> Unit,
     onExpandBubble: (BubbleState, PresentationMode) -> Unit,
     onCollapseBubble: (BubbleState) -> Unit,
+    onTogglePinBubble: (BubbleState) -> Unit,
     onDismissBubble: (BubbleState) -> Unit,
+    onGoToAdd: () -> Unit,
 ) {
     val tokens = LocalSolTokens.current
-    val allBubbles = snapshot.activeBubbles + snapshot.dockedBubbles + snapshot.overflowBubbles
+    var diagnosticsExpanded by remember { mutableStateOf(false) }
+
+    val openBubbles = remember(allBubbles) {
+        allBubbles.filter {
+            it.presentation == PresentationMode.EXPANDED_FLOATING ||
+                it.presentation == PresentationMode.EXPANDED_SIDE_SHEET
+        }
+    }
+    val savedBubbles = remember(allBubbles) {
+        allBubbles.filter {
+            it.presentation == PresentationMode.COLLAPSED_DOCK ||
+                it.presentation == PresentationMode.OVERFLOW
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // Summary KPI strip
+        // 1) Compact Focus Mode Pill Row (single quiet bar right above live bubbles)
         item {
-            SolCard(title = "Live Workspace Summary") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    MetricBox(
-                        label = "ACTIVE",
-                        value = "${snapshot.activeBubbles.size}/2",
-                        modifier = Modifier.weight(1f),
-                    )
-                    MetricBox(
-                        label = "DOCKED",
-                        value = "${snapshot.dockedBubbles.size}/5",
-                        modifier = Modifier.weight(1f),
-                    )
-                    MetricBox(
-                        label = "OVERFLOW",
-                        value = "${snapshot.overflowBubbles.size}",
-                        modifier = Modifier.weight(1f),
-                    )
-                    MetricBox(
-                        label = "AI STAGED",
-                        value = "$aiCount",
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Rail: ${if (overlayRunning) "ACTIVE" else "STOPPED"} · ${snapshot.railState.name.lowercase()} · Focus: ${snapshot.focusMode.name.lowercase()}",
-                        color = tokens.secondaryInk,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    SolButton(
-                        label = "Undo / Clear AI ($aiCount)",
-                        inverted = aiCount > 0,
-                        onClick = onClearAi,
-                    )
-                }
-            }
-        }
-
-        // Focus Mode + Rail Ergonomics
-        item {
-            SolCard(title = "Calm Focus & Rail Ergonomics") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
-                    text = "Focus Mode (Reading / Writing / DND downgrades AI active_present to silent_stage)",
+                    text = "Focus:",
                     color = tokens.secondaryInk,
-                    fontSize = 12.5.sp,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(end = 4.dp),
                 )
-                Spacer(modifier = Modifier.height(8.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FocusMode.entries.forEach { mode ->
-                        SolButton(
-                            label = mode.name.lowercase().replaceFirstChar { it.uppercase() },
-                            inverted = snapshot.focusMode == mode,
-                            onClick = { onFocusModeSelected(mode) },
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-                HorizontalDivider(thickness = 1.dp, color = tokens.hairline)
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "Rail Edge:",
-                            color = tokens.primaryInk,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        SolButton(
-                            label = "Left",
-                            inverted = anchorEdge == AnchorEdge.LEFT,
-                            onClick = { onAnchorEdgeSelected(AnchorEdge.LEFT) },
-                        )
-                        SolButton(
-                            label = "Right",
-                            inverted = anchorEdge == AnchorEdge.RIGHT,
-                            onClick = { onAnchorEdgeSelected(AnchorEdge.RIGHT) },
-                        )
-                    }
+                FocusMode.entries.forEach { mode ->
                     SolButton(
-                        label = if (autoTuck) "Auto-Tuck: ON" else "Auto-Tuck: OFF",
-                        inverted = autoTuck,
-                        onClick = onToggleAutoTuck,
+                        label = humanFocusLabel(mode),
+                        variant = if (snapshot.focusMode == mode) SolButtonVariant.SELECTED else SolButtonVariant.SECONDARY,
+                        onClick = { onFocusModeSelected(mode) },
                     )
                 }
             }
         }
 
-        // Live Bubbles List
-        item {
-            Text(
-                text = "Live Bubbles (${allBubbles.size})",
-                color = tokens.primaryInk,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-        }
-
+        // 2) LIVE BUBBLES FIRST (immediately visible in the first 180dp!)
         if (allBubbles.isEmpty()) {
             item {
-                SolCard(title = "No Bubbles Staged") {
+                SolCard(title = "Nothing saved yet") {
                     Text(
-                        text = "Use the Launch tab to stage an App, Conversation, Flynx Link Bubble, Micro-Tool, or Workspace Preset — or connect an AI agent via 127.0.0.1:8765 / MCP.",
+                        text = "Put aside articles, quick notes, apps, or conversations here and retrieve them anytime from the edge rail.",
                         color = tokens.secondaryInk,
-                        fontSize = 13.5.sp,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    SolButton(
+                        label = "+ Add a bubble or preset",
+                        variant = SolButtonVariant.PRIMARY,
+                        onClick = onGoToAdd,
                     )
                 }
             }
         } else {
-            items(allBubbles, key = { it.id }) { bubble ->
-                BubbleRowCard(
-                    bubble = bubble,
-                    onExpandFloat = { onExpandBubble(bubble, PresentationMode.EXPANDED_FLOATING) },
-                    onExpandSide = { onExpandBubble(bubble, PresentationMode.EXPANDED_SIDE_SHEET) },
-                    onCollapse = { onCollapseBubble(bubble) },
-                    onDismiss = { onDismissBubble(bubble) },
-                )
+            if (openBubbles.isNotEmpty()) {
+                item {
+                    SectionHeading("Open (${openBubbles.size})")
+                }
+                items(openBubbles, key = { "open_${it.id}" }) { bubble ->
+                    BubbleRowCard(
+                        bubble = bubble,
+                        onExpandFloat = { onExpandBubble(bubble, PresentationMode.EXPANDED_FLOATING) },
+                        onExpandSide = { onExpandBubble(bubble, PresentationMode.EXPANDED_SIDE_SHEET) },
+                        onCollapse = { onCollapseBubble(bubble) },
+                        onTogglePin = { onTogglePinBubble(bubble) },
+                        onDismiss = { onDismissBubble(bubble) },
+                    )
+                }
+            }
+
+            if (savedBubbles.isNotEmpty()) {
+                item {
+                    SectionHeading("Saved for later (${savedBubbles.size})")
+                }
+                items(savedBubbles, key = { "saved_${it.id}" }) { bubble ->
+                    BubbleRowCard(
+                        bubble = bubble,
+                        onExpandFloat = { onExpandBubble(bubble, PresentationMode.EXPANDED_FLOATING) },
+                        onExpandSide = { onExpandBubble(bubble, PresentationMode.EXPANDED_SIDE_SHEET) },
+                        onCollapse = { onCollapseBubble(bubble) },
+                        onTogglePin = { onTogglePinBubble(bubble) },
+                        onDismiss = { onDismissBubble(bubble) },
+                    )
+                }
+            }
+
+            if (unpinnedAiCount > 0) {
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        SolButton(
+                            label = "Clear unpinned AI items ($unpinnedAiCount)",
+                            variant = SolButtonVariant.DESTRUCTIVE_OUTLINE,
+                            onClick = onClearAi,
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3) Diagnostics & Rail Controls — collapsed by default so live content stays dominant
+        item {
+            Spacer(modifier = Modifier.height(4.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = tokens.surface,
+                border = BorderStroke(1.dp, tokens.hairline),
+                shadowElevation = 0.dp,
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable(role = Role.Button) { diagnosticsExpanded = !diagnosticsExpanded },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Diagnostics & Rail details",
+                            color = tokens.primaryInk,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = if (diagnosticsExpanded) "Hide ▲" else "Show ▼",
+                            color = tokens.secondaryInk,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    if (diagnosticsExpanded) {
+                        HorizontalDivider(thickness = 1.dp, color = tokens.hairline)
+                        Text(
+                            text = "Rail: ${if (overlayRunning) "Running" else "Stopped"} · ${humanRailState(snapshot.railState)} · Edge: ${anchorEdge.name.lowercase()}",
+                            color = tokens.secondaryInk,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SolButton(
+                                label = "Left edge",
+                                variant = if (anchorEdge == AnchorEdge.LEFT) SolButtonVariant.SELECTED else SolButtonVariant.SECONDARY,
+                                onClick = { onAnchorEdgeSelected(AnchorEdge.LEFT) },
+                            )
+                            SolButton(
+                                label = "Right edge",
+                                variant = if (anchorEdge == AnchorEdge.RIGHT) SolButtonVariant.SELECTED else SolButtonVariant.SECONDARY,
+                                onClick = { onAnchorEdgeSelected(AnchorEdge.RIGHT) },
+                            )
+                            SolButton(
+                                label = if (autoTuck) "Auto-tuck: On" else "Auto-tuck: Off",
+                                variant = if (autoTuck) SolButtonVariant.SELECTED else SolButtonVariant.SECONDARY,
+                                onClick = onToggleAutoTuck,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BubbleRowCard(
     bubble: BubbleState,
     onExpandFloat: () -> Unit,
     onExpandSide: () -> Unit,
     onCollapse: () -> Unit,
+    onTogglePin: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val tokens = LocalSolTokens.current
     val isExpanded = bubble.presentation == PresentationMode.EXPANDED_FLOATING ||
         bubble.presentation == PresentationMode.EXPANDED_SIDE_SHEET
     val isAi = bubble.origin.actor == ActorKind.AI
+    val isPinned = bubble.pinPolicy != PinPolicy.EPHEMERAL
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(10.dp),
         color = if (isExpanded) tokens.surface else tokens.ground,
-        border = BorderStroke(if (isExpanded) 1.5.dp else 1.dp, tokens.strongBorder),
+        border = BorderStroke(if (isExpanded) 1.5.dp else 1.dp, if (isExpanded) tokens.strongBorder else tokens.hairline),
         shadowElevation = 0.dp,
     ) {
         Column(
@@ -741,53 +889,69 @@ private fun BubbleRowCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
+                    val displayTitle = bubble.target.link?.title?.takeIf { it.isNotBlank() } ?: bubble.label
                     Text(
-                        text = bubble.label,
+                        text = displayTitle,
                         color = tokens.maxInk,
                         fontSize = 15.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val meta = buildString {
-                        append(bubble.kind.name)
-                        append(" · ")
-                        append(bubble.presentation.name.lowercase())
-                        append(" · ")
-                        append(bubble.statusGlyph.name.lowercase())
-                        if (isAi) {
-                            append(" · ✦ ")
-                            append(bubble.origin.creatorAgentId ?: "AI")
-                        }
+                    val metaParts = buildList {
+                        add(humanKindLabel(bubble.kind))
+                        bubble.target.link?.readingTimeMin?.takeIf { it > 0 }?.let { add("$it min read") }
+                        if (isPinned) add("Pinned")
+                        if (bubble.presentation == PresentationMode.EXPANDED_SIDE_SHEET) add("Side sheet")
+                        else if (bubble.presentation == PresentationMode.EXPANDED_FLOATING) add("Floating")
+                        else if (bubble.presentation == PresentationMode.OVERFLOW) add("In overflow")
+                        if (bubble.unreadCount > 0) add("${bubble.unreadCount} unread")
+                        if (isAi) add("✦ Suggested by ${bubble.origin.creatorAgentId ?: "AI"}")
                     }
                     Text(
-                        text = meta,
+                        text = metaParts.joinToString(" · "),
                         color = tokens.secondaryInk,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.5.sp,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
 
             if (!bubble.origin.reason.isNullOrBlank()) {
                 Text(
-                    text = "Reason: ${bubble.origin.reason}",
+                    text = bubble.origin.reason!!,
                     color = tokens.secondaryInk,
                     fontSize = 12.5.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                SolButton(label = "Float", inverted = bubble.presentation == PresentationMode.EXPANDED_FLOATING, onClick = onExpandFloat)
-                SolButton(label = "Side Sheet", inverted = bubble.presentation == PresentationMode.EXPANDED_SIDE_SHEET, onClick = onExpandSide)
+                SolButton(
+                    label = "Float",
+                    variant = if (bubble.presentation == PresentationMode.EXPANDED_FLOATING) SolButtonVariant.SELECTED else SolButtonVariant.SECONDARY,
+                    onClick = onExpandFloat,
+                )
+                SolButton(
+                    label = "Side Sheet",
+                    variant = if (bubble.presentation == PresentationMode.EXPANDED_SIDE_SHEET) SolButtonVariant.SELECTED else SolButtonVariant.SECONDARY,
+                    onClick = onExpandSide,
+                )
                 if (isExpanded) {
-                    SolButton(label = "Dock", inverted = false, onClick = onCollapse)
+                    SolButton(label = "Dock", variant = SolButtonVariant.SECONDARY, onClick = onCollapse)
                 }
-                Spacer(modifier = Modifier.weight(1f))
-                SolButton(label = "Dismiss", inverted = false, onClick = onDismiss)
+                SolButton(
+                    label = if (isPinned) "Pinned" else "Pin",
+                    variant = if (isPinned) SolButtonVariant.SELECTED else SolButtonVariant.SECONDARY,
+                    onClick = onTogglePin,
+                )
+                SolButton(label = "Dismiss", variant = SolButtonVariant.DESTRUCTIVE_OUTLINE, onClick = onDismiss)
             }
         }
     }
@@ -803,40 +967,40 @@ private fun QuickLaunchTab(
     val tokens = LocalSolTokens.current
     val context = LocalContext.current
 
-    var linkUrl by remember { mutableStateOf("https://daylightcomputer.com") }
+    var linkUrl by remember { mutableStateOf("https://daylightcomputer.com/product") }
     var readerMode by remember { mutableStateOf(true) }
     var convLabel by remember { mutableStateOf("Design Sync") }
     var convPackage by remember { mutableStateOf("org.telegram.messenger") }
     var convUri by remember { mutableStateOf("tg://openmessage?user_id=design_sync") }
 
     val installedApps = remember(context) { queryInstalledLaunchableApps(context, limit = 10) }
+    val presets = remember(anchorEdge) { WorkspacePresetCatalog.builtinPresets(anchorEdge) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // 1) Flynx-style Link Bubble
+        // 1) Save an Article / Link Bubble
         item {
-            SolCard(title = "Queue Flynx-Style Link Bubble") {
+            SolCard(title = "Save an article for later") {
                 SolTextField(
                     value = linkUrl,
                     onValueChange = { linkUrl = it },
                     placeholder = "https://example.com/article",
                 )
                 Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     SolButton(
-                        label = if (readerMode) "Reader Mode: ON" else "Reader Mode: OFF",
-                        inverted = readerMode,
+                        label = if (readerMode) "Reader mode: On" else "Reader mode: Off",
+                        variant = if (readerMode) SolButtonVariant.SELECTED else SolButtonVariant.SECONDARY,
                         onClick = { readerMode = !readerMode },
                     )
                     SolButton(
-                        label = "Stage Link Bubble",
-                        inverted = true,
+                        label = "Save link bubble",
+                        variant = SolButtonVariant.PRIMARY,
                         onClick = {
                             val res = host.engine.openLink(
                                 url = linkUrl,
@@ -847,64 +1011,89 @@ private fun QuickLaunchTab(
                             )
                             if (res.ok && res.value != null) {
                                 host.onLinkBubbleStaged(res.value!!.id, linkUrl, readerMode)
-                                onMessage("Staged Link Bubble: ${res.value!!.label}")
+                                onMessage("Saved \"${res.value!!.label}\" to your rail.")
                             } else {
-                                onMessage("Link error: ${res.errorMessage ?: res.errorCode}")
+                                onMessage("Couldn't save link: ${res.errorMessage ?: res.errorCode}")
                             }
                         },
                     )
                 }
-                Spacer(modifier = Modifier.height(10.dp))
+            }
+        }
+
+        // 2) Built-in Workspace Presets from shared `:core-state` WorkspacePresetCatalog
+        item {
+            SolCard(title = "Workspace Presets") {
                 Text(
-                    text = "Calm Sample Articles:",
+                    text = "Shared catalog presets stage cleanly and keep your pinned bubbles intact.",
                     color = tokens.secondaryInk,
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace,
+                    fontSize = 13.sp,
                 )
                 Spacer(modifier = Modifier.height(6.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    val samples = listOf(
-                        "LivePaper Display Notes" to "https://daylightcomputer.com/product",
-                        "Calm Technology" to "https://calmtech.com/index.html",
-                        "Android 13 Freeform" to "https://developer.android.com/guide/topics/large-screens/multi-window-support",
-                    )
-                    samples.forEach { (title, url) ->
-                        SolButton(
-                            label = title,
-                            inverted = false,
-                            onClick = {
-                                val res = host.engine.openLink(
-                                    url = url,
-                                    readerMode = true,
-                                    title = title,
-                                    actor = ActorKind.HUMAN,
-                                    requestedPresentation = PresentationMode.COLLAPSED_DOCK,
-                                    anchorEdge = anchorEdge,
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    presets.forEach { preset ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(tokens.surface, RoundedCornerShape(8.dp))
+                                .border(1.dp, tokens.hairline, RoundedCornerShape(8.dp))
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                Text(
+                                    text = preset.name,
+                                    color = tokens.maxInk,
+                                    fontSize = 14.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
-                                if (res.ok && res.value != null) {
-                                    host.onLinkBubbleStaged(res.value!!.id, url, true)
-                                    onMessage("Queued '$title' in Monochrome Reader Mode.")
-                                }
-                            },
-                        )
+                                Text(
+                                    text = preset.description,
+                                    color = tokens.secondaryInk,
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 17.sp,
+                                )
+                            }
+                            SolButton(
+                                label = "Apply",
+                                variant = SolButtonVariant.SECONDARY,
+                                onClick = {
+                                    val res = host.engine.applyNamedPreset(
+                                        presetName = preset.id,
+                                        actor = ActorKind.HUMAN,
+                                        anchorEdge = anchorEdge,
+                                    )
+                                    if (res.ok && res.value != null) {
+                                        val staged = res.value!!.staged
+                                        staged.filter { it.kind == BubbleKind.LINK }.forEach { linkBubble ->
+                                            val link = linkBubble.target.link
+                                            if (link != null) {
+                                                host.onLinkBubbleStaged(linkBubble.id, link.url, link.readerMode)
+                                            }
+                                        }
+                                        onMessage("Applied ${preset.name} preset (${staged.size} staged).")
+                                    } else {
+                                        onMessage("Preset blocked: ${res.errorMessage ?: res.errorCode}")
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // 2) Ephemeral Micro-Tools
+        // 3) Quick Micro-Tools
         item {
-            SolCard(title = "Open Monochrome Micro-Tool") {
+            SolCard(title = "Open a Monochrome Tool") {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     SolButton(
                         label = "Scratchpad (Wacom Ink)",
-                        inverted = false,
+                        variant = SolButtonVariant.SECONDARY,
                         onClick = {
                             host.engine.openMicroTool(
                                 microToolSpec = MicroToolSpec(
@@ -916,165 +1105,62 @@ private fun QuickLaunchTab(
                                 requestedPresentation = PresentationMode.EXPANDED_FLOATING,
                                 geometry = BubbleGeometry(anchorEdge = anchorEdge),
                             )
-                            onMessage("Opened Wacom Ink Scratchpad.")
+                            onMessage("Opened Paper Scratchpad.")
                         },
                     )
                     SolButton(
-                        label = "Agent Monitor",
-                        inverted = false,
+                        label = "Quick Capture",
+                        variant = SolButtonVariant.SECONDARY,
                         onClick = {
                             host.engine.openMicroTool(
                                 microToolSpec = MicroToolSpec(
-                                    toolType = MicroToolType.AGENT_PROGRESS,
-                                    title = "Research Synthesis",
-                                    body = "Summarizing 3 staged articles into monochrome bullet notes.",
-                                    progressFraction = 0.64,
-                                    actions = listOf(
-                                        MicroToolAction("approve", "Approve", MicroToolActionStyle.PRIMARY_INK),
-                                        MicroToolAction("pause", "Pause", MicroToolActionStyle.SECONDARY_OUTLINE),
-                                        MicroToolAction("dismiss", "Dismiss", MicroToolActionStyle.DESTRUCTIVE_OUTLINE),
-                                    ),
+                                    toolType = MicroToolType.QUICK_CAPTURE,
+                                    title = "Quick Capture",
+                                    body = "",
                                 ),
-                                actor = ActorKind.AI,
-                                agentId = "research-ai",
-                                reason = "Live research synthesis progress",
-                                statusGlyph = StatusGlyph.RUNNING,
-                                shortCaption = "Reading 2/3 sources",
-                                requestedPresentation = PresentationMode.COLLAPSED_DOCK,
+                                actor = ActorKind.HUMAN,
+                                requestedPresentation = PresentationMode.EXPANDED_FLOATING,
                                 geometry = BubbleGeometry(anchorEdge = anchorEdge),
                             )
-                            onMessage("Staged AI Agent Monitor bubble quietly on rail.")
+                            onMessage("Opened Quick Capture.")
                         },
                     )
                     SolButton(
                         label = "Review Checklist",
-                        inverted = false,
+                        variant = SolButtonVariant.SECONDARY,
                         onClick = {
                             host.engine.openMicroTool(
                                 microToolSpec = MicroToolSpec(
                                     toolType = MicroToolType.CHECKLIST,
-                                    title = "DC-1 Review Checklist",
+                                    title = "Review Checklist",
                                     checklistItems = listOf(
-                                        ChecklistItem("c1", "Verify 60Hz LivePaper motion", true),
-                                        ChecklistItem("c2", "Test Wacom stylus hover peek", false),
-                                        ChecklistItem("c3", "Confirm human dismissal veto", false),
+                                        ChecklistItem("c1", "Check LivePaper legibility", true),
+                                        ChecklistItem("c2", "Test Wacom hover peek", false),
+                                        ChecklistItem("c3", "Verify quiet focus mode", false),
                                     ),
                                 ),
                                 actor = ActorKind.HUMAN,
                                 requestedPresentation = PresentationMode.EXPANDED_SIDE_SHEET,
                                 geometry = BubbleGeometry(anchorEdge = anchorEdge),
                             )
-                            onMessage("Opened Review Checklist in 4:3 Side Sheet.")
+                            onMessage("Opened Review Checklist.")
                         },
                     )
                     SolButton(
                         label = "Focus Timer (25m)",
-                        inverted = false,
+                        variant = SolButtonVariant.SECONDARY,
                         onClick = {
                             host.engine.openMicroTool(
                                 microToolSpec = MicroToolSpec(
                                     toolType = MicroToolType.TIMER,
-                                    title = "Deep Reading Timer",
+                                    title = "Focus Timer",
                                     body = "25-minute calm focus sprint",
                                 ),
                                 actor = ActorKind.HUMAN,
                                 requestedPresentation = PresentationMode.EXPANDED_FLOATING,
                                 geometry = BubbleGeometry(anchorEdge = anchorEdge),
                             )
-                            onMessage("Opened 25m Focus Timer.")
-                        },
-                    )
-                }
-            }
-        }
-
-        // 3) Workspace Presets
-        item {
-            SolCard(title = "Workspace Presets (Atomic Stage)") {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    SolButton(
-                        label = "Research Preset",
-                        inverted = true,
-                        onClick = {
-                            val res = host.engine.applyWorkspacePreset(
-                                presetName = "Research",
-                                specs = listOf(
-                                    PresetBubbleSpec(
-                                        kind = BubbleKind.LINK,
-                                        url = "https://daylightcomputer.com/product",
-                                        label = "LivePaper Spec",
-                                        readerMode = true,
-                                        anchorEdge = anchorEdge,
-                                    ),
-                                    PresetBubbleSpec(
-                                        kind = BubbleKind.MICRO_TOOL,
-                                        label = "Research Scratchpad",
-                                        anchorEdge = anchorEdge,
-                                        microToolSpec = MicroToolSpec(
-                                            toolType = MicroToolType.SCRATCHPAD,
-                                            title = "Research Scratchpad",
-                                        ),
-                                    ),
-                                    PresetBubbleSpec(
-                                        kind = BubbleKind.APP,
-                                        packageName = "md.obsidian",
-                                        label = "Obsidian",
-                                        anchorEdge = anchorEdge,
-                                    ),
-                                ),
-                                actor = ActorKind.HUMAN,
-                            )
-                            onMessage("Applied Research preset (${res.value?.staged?.size ?: 0} staged).")
-                        },
-                    )
-                    SolButton(
-                        label = "Review Preset",
-                        inverted = false,
-                        onClick = {
-                            val res = host.engine.applyWorkspacePreset(
-                                presetName = "Review",
-                                specs = listOf(
-                                    PresetBubbleSpec(
-                                        kind = BubbleKind.MICRO_TOOL,
-                                        label = "Agent Monitor",
-                                        anchorEdge = anchorEdge,
-                                        microToolSpec = MicroToolSpec(
-                                            toolType = MicroToolType.AGENT_PROGRESS,
-                                            title = "PR Review Agent",
-                                            body = "Awaiting human sign-off on 2 files.",
-                                            progressFraction = 0.85,
-                                        ),
-                                    ),
-                                    PresetBubbleSpec(
-                                        kind = BubbleKind.MICRO_TOOL,
-                                        label = "Sign-Off Checklist",
-                                        anchorEdge = anchorEdge,
-                                        microToolSpec = MicroToolSpec(
-                                            toolType = MicroToolType.CHECKLIST,
-                                            title = "Sign-Off Checklist",
-                                            checklistItems = listOf(
-                                                ChecklistItem("r1", "Check unit tests", true),
-                                                ChecklistItem("r2", "Inspect monochrome contrast", false),
-                                            ),
-                                        ),
-                                    ),
-                                ),
-                                actor = ActorKind.HUMAN,
-                            )
-                            onMessage("Applied Review preset (${res.value?.staged?.size ?: 0} staged).")
-                        },
-                    )
-                    SolButton(
-                        label = "Focus Preset",
-                        inverted = false,
-                        onClick = {
-                            val cleared = host.engine.clearAiStaged(includePinned = false)
-                            host.engine.setFocusMode(FocusMode.READING)
-                            host.engine.setRailState(RailState.AUTO_TUCKED_TAB)
-                            onMessage("Focus preset active: Reading mode, auto-tucked rail, cleared $cleared AI bubbles.")
+                            onMessage("Opened 25-minute Focus Timer.")
                         },
                     )
                 }
@@ -1083,7 +1169,7 @@ private fun QuickLaunchTab(
 
         // 4) Open Installed App as Bubble
         item {
-            SolCard(title = "Open App as Bubble") {
+            SolCard(title = "Pin an App") {
                 val quickApps = if (installedApps.isNotEmpty()) {
                     installedApps
                 } else {
@@ -1101,7 +1187,7 @@ private fun QuickLaunchTab(
                     quickApps.forEach { app ->
                         SolButton(
                             label = app.label,
-                            inverted = false,
+                            variant = SolButtonVariant.SECONDARY,
                             onClick = {
                                 val res = host.engine.openOrStageBubble(
                                     id = "app-${app.packageName.substringAfterLast('.')}",
@@ -1117,7 +1203,7 @@ private fun QuickLaunchTab(
                                     geometry = BubbleGeometry(anchorEdge = anchorEdge),
                                 )
                                 if (res.ok) {
-                                    onMessage("Staged app bubble: ${app.label}")
+                                    onMessage("Added ${app.label} to rail.")
                                 }
                             },
                         )
@@ -1128,16 +1214,16 @@ private fun QuickLaunchTab(
 
         // 5) Pin Conversation Deep-Link
         item {
-            SolCard(title = "Pin Conversation Deep-Link") {
-                SolTextField(value = convLabel, onValueChange = { convLabel = it }, placeholder = "Conversation title")
+            SolCard(title = "Pin a Conversation") {
+                SolTextField(value = convLabel, onValueChange = { convLabel = it }, placeholder = "Conversation name")
                 Spacer(modifier = Modifier.height(6.dp))
-                SolTextField(value = convPackage, onValueChange = { convPackage = it }, placeholder = "Package (e.g. org.telegram.messenger)")
+                SolTextField(value = convPackage, onValueChange = { convPackage = it }, placeholder = "App package (e.g. org.telegram.messenger)")
                 Spacer(modifier = Modifier.height(6.dp))
                 SolTextField(value = convUri, onValueChange = { convUri = it }, placeholder = "Deep-link URI (tg://, mailto:)")
                 Spacer(modifier = Modifier.height(8.dp))
                 SolButton(
-                    label = "Pin Conversation Bubble",
-                    inverted = true,
+                    label = "Pin conversation",
+                    variant = SolButtonVariant.SECONDARY,
                     onClick = {
                         val res = host.engine.openConversation(
                             packageName = convPackage,
@@ -1150,9 +1236,9 @@ private fun QuickLaunchTab(
                             geometry = BubbleGeometry(anchorEdge = anchorEdge),
                         )
                         if (res.ok) {
-                            onMessage("Pinned conversation: $convLabel")
+                            onMessage("Pinned conversation \"$convLabel\".")
                         } else {
-                            onMessage("Failed: ${res.errorMessage}")
+                            onMessage("Couldn't pin: ${res.errorMessage}")
                         }
                     },
                 )
@@ -1167,6 +1253,7 @@ private fun CoAgencyTab(
     host: BubblesConsoleHost,
     defaultTier: AutonomyTier,
     privacyFilter: Boolean,
+    currentFocusMode: FocusMode,
     refreshKey: Int,
     snapshotTimestamp: Long,
     onRefresh: () -> Unit,
@@ -1183,32 +1270,42 @@ private fun CoAgencyTab(
     ) {
         // Global autonomy & privacy controls
         item {
-            SolCard(title = "Global Co-Agency Guardrails") {
+            SolCard(title = "Default AI Behavior & Privacy") {
                 Text(
-                    text = "Default AI Autonomy Tier",
-                    color = tokens.primaryInk,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Medium,
+                    text = "When an AI suggests a bubble without specifying urgency:",
+                    color = tokens.secondaryInk,
+                    fontSize = 13.sp,
                 )
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     AutonomyTier.entries.forEach { tier ->
                         SolButton(
-                            label = tier.name.lowercase().replace('_', ' '),
-                            inverted = defaultTier == tier,
+                            label = humanAutonomyLabel(tier),
+                            variant = if (defaultTier == tier) SolButtonVariant.SELECTED else SolButtonVariant.SECONDARY,
                             onClick = {
                                 host.setDefaultAutonomyTier(tier)
-                                onMessage("Default autonomy tier: ${tier.name.lowercase()}.")
+                                onMessage("Default AI behavior set to \"${humanAutonomyLabel(tier)}\".")
                             },
                         )
                     }
                 }
+                if (currentFocusMode != FocusMode.OFF) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "${humanFocusLabel(currentFocusMode)} focus is active — AI items stay quiet on the rail regardless of tier.",
+                        color = tokens.secondaryInk,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(12.dp))
                 HorizontalDivider(thickness = 1.dp, color = tokens.hairline)
                 Spacer(modifier = Modifier.height(12.dp))
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1216,22 +1313,28 @@ private fun CoAgencyTab(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Privacy Filter (Metadata Only)",
+                            text = "Strict Privacy (Metadata Only)",
                             color = tokens.primaryInk,
-                            fontSize = 14.sp,
+                            fontSize = 14.5.sp,
                             fontWeight = FontWeight.Medium,
                         )
                         Text(
-                            text = "Never expose raw screen text, keystrokes, or message bodies to AI workspace snapshots.",
+                            text = "Keeps private Scratchpad notes, Quick Captures, and conversation message previews out of AI workspace snapshots. Agents only see bubble titles, types, and metadata.",
                             color = tokens.secondaryInk,
-                            fontSize = 12.sp,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
                         )
                     }
                     Spacer(modifier = Modifier.width(12.dp))
-                    SolButton(
-                        label = if (privacyFilter) "STRICT ON" else "RELAXED",
-                        inverted = privacyFilter,
-                        onClick = { host.setPrivacyFilterEnabled(!privacyFilter) },
+                    SolSwitchButton(
+                        checked = privacyFilter,
+                        checkedLabel = "Strict On",
+                        uncheckedLabel = "Relaxed",
+                        onToggle = {
+                            val next = !privacyFilter
+                            host.setPrivacyFilterEnabled(next)
+                            onMessage(if (next) "Strict Privacy on — private notes & message previews hidden from AI." else "Strict Privacy relaxed.")
+                        },
                     )
                 }
             }
@@ -1239,22 +1342,23 @@ private fun CoAgencyTab(
 
         // Per-Agent Permissions
         item {
-            SolCard(title = "Per-Agent Permission Profiles (${profiles.size})") {
+            SolCard(title = "Connected AI Agents (${profiles.size})") {
                 if (profiles.isEmpty()) {
                     Text(
-                        text = "No named agents registered yet. Unknown agents default to stage_only.",
+                        text = "No named agents registered yet. Unknown agents can only add items quietly.",
                         color = tokens.secondaryInk,
-                        fontSize = 13.sp,
+                        fontSize = 13.5.sp,
                     )
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         profiles.forEach { profile ->
                             AgentProfileRow(
                                 profile = profile,
+                                focusActive = currentFocusMode != FocusMode.OFF,
                                 onUpdate = { updated ->
                                     host.engine.registerAgentProfile(updated)
                                     onRefresh()
-                                    onMessage("Updated ${updated.agentId} -> ${updated.permissionLevel.name.lowercase()}.")
+                                    onMessage("Updated ${updated.displayName} permissions.")
                                 },
                             )
                         }
@@ -1276,7 +1380,7 @@ private fun CoAgencyTab(
                     }
                     SolButton(
                         label = "Register",
-                        inverted = true,
+                        variant = SolButtonVariant.PRIMARY,
                         onClick = {
                             val trimmed = newAgentId.trim()
                             if (trimmed.isNotEmpty()) {
@@ -1289,7 +1393,7 @@ private fun CoAgencyTab(
                                 )
                                 newAgentId = ""
                                 onRefresh()
-                                onMessage("Registered agent '$trimmed' as stage_only.")
+                                onMessage("Registered \"$trimmed\" (can suggest items quietly).")
                             }
                         },
                     )
@@ -1299,10 +1403,10 @@ private fun CoAgencyTab(
 
         // Dismissal Veto Memory Viewer
         item {
-            SolCard(title = "Human Dismissal Veto Memory (${vetoes.size})") {
+            SolCard(title = "Dismissed Suggestions (${vetoes.size})") {
                 if (vetoes.isEmpty()) {
                     Text(
-                        text = "No active AI vetoes. When you dismiss an AI-staged bubble, its target is suppressed here for the session + 30 min cooldown.",
+                        text = "When you dismiss an AI-suggested bubble, it won't reappear for this session or during its 30-minute cooldown.",
                         color = tokens.secondaryInk,
                         fontSize = 13.sp,
                     )
@@ -1315,7 +1419,7 @@ private fun CoAgencyTab(
                                 onClear = {
                                     host.engine.clearVeto(targetKey)
                                     onRefresh()
-                                    onMessage("Cleared veto for '$targetKey'.")
+                                    onMessage("Allowed \"$targetKey\" again.")
                                 },
                             )
                         }
@@ -1330,6 +1434,7 @@ private fun CoAgencyTab(
 @Composable
 private fun AgentProfileRow(
     profile: AgentPermissionProfile,
+    focusActive: Boolean,
     onUpdate: (AgentPermissionProfile) -> Unit,
 ) {
     val tokens = LocalSolTokens.current
@@ -1338,7 +1443,7 @@ private fun AgentProfileRow(
             .fillMaxWidth()
             .background(tokens.surface, RoundedCornerShape(8.dp))
             .border(1.dp, tokens.hairline, RoundedCornerShape(8.dp))
-            .padding(10.dp),
+            .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
@@ -1349,15 +1454,17 @@ private fun AgentProfileRow(
             Text(
                 text = "${profile.displayName} (${profile.agentId})",
                 color = tokens.maxInk,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = "max ${profile.maxStagedBubbles}",
                 color = tokens.secondaryInk,
                 fontFamily = FontFamily.Monospace,
-                fontSize = 11.5.sp,
+                fontSize = 12.sp,
             )
         }
         FlowRow(
@@ -1366,8 +1473,8 @@ private fun AgentProfileRow(
         ) {
             AgentPermissionLevel.entries.forEach { level ->
                 SolButton(
-                    label = level.name.lowercase().replace('_', ' '),
-                    inverted = profile.permissionLevel == level,
+                    label = humanPermissionLabel(level),
+                    variant = if (profile.permissionLevel == level) SolButtonVariant.SELECTED else SolButtonVariant.SECONDARY,
                     onClick = {
                         onUpdate(
                             profile.copy(
@@ -1379,14 +1486,22 @@ private fun AgentProfileRow(
                 )
             }
             if (profile.permissionLevel == AgentPermissionLevel.FULL_CONTROL) {
-                SolButton(
-                    label = if (profile.allowActivePresent) "Active Present: ON" else "Active Present: OFF",
-                    inverted = profile.allowActivePresent,
-                    onClick = {
+                SolSwitchButton(
+                    checked = profile.allowActivePresent,
+                    checkedLabel = "May interrupt me",
+                    uncheckedLabel = "Quiet only",
+                    onToggle = {
                         onUpdate(profile.copy(allowActivePresent = !profile.allowActivePresent))
                     },
                 )
             }
+        }
+        if (focusActive && profile.allowActivePresent) {
+            Text(
+                text = "Temporarily quiet while Focus mode is on.",
+                color = tokens.secondaryInk,
+                fontSize = 12.sp,
+            )
         }
     }
 }
@@ -1405,7 +1520,7 @@ private fun VetoMemoryRow(
         modifier = Modifier
             .fillMaxWidth()
             .background(tokens.surface, RoundedCornerShape(8.dp))
-            .border(1.dp, tokens.strongBorder, RoundedCornerShape(8.dp))
+            .border(1.dp, tokens.hairline, RoundedCornerShape(8.dp))
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1416,24 +1531,23 @@ private fun VetoMemoryRow(
                 color = tokens.maxInk,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 12.5.sp,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             val detail = buildString {
-                append("dismissed ${memory.dismissCount}x")
+                append("Dismissed ${memory.dismissCount}x")
                 if (remainingMin != null) append(" · ${remainingMin}m cooldown")
-                if (memory.suppressedForSession) append(" · session veto")
+                if (memory.suppressedForSession) append(" · muted this session")
             }
             Text(
                 text = detail,
                 color = tokens.secondaryInk,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.5.sp,
+                fontSize = 12.sp,
             )
         }
         Spacer(modifier = Modifier.width(8.dp))
-        SolButton(label = "Clear Veto", inverted = false, onClick = onClear)
+        SolButton(label = "Allow again", variant = SolButtonVariant.SECONDARY, onClick = onClear)
     }
 }
 
@@ -1446,15 +1560,23 @@ private fun AuditLogTab(
 ) {
     val tokens = LocalSolTokens.current
     var filterMode by remember { mutableStateOf("all") }
-    val allEntries = remember(engine, snapshotTimestamp, refreshKey) { engine.auditLog.query(sinceSeq = 0L, limit = 100).reversed() }
-    val filtered = remember(allEntries, filterMode) {
+
+    // Filter the FULL retained 256-entry ring buffer BEFORE limiting display!
+    val allRetained = remember(engine, snapshotTimestamp, refreshKey) {
+        engine.auditLog.latest(AuditRingBuffer.DEFAULT_CAPACITY).reversed()
+    }
+    val aiCount = remember(allRetained) { allRetained.count { it.actor == ActorKind.AI } }
+    val guardedCount = remember(allRetained) {
+        allRetained.count { it.outcome == AuditOutcome.DENIED || it.outcome == AuditOutcome.DOWNGRADED }
+    }
+    val filtered = remember(allRetained, filterMode) {
         when (filterMode) {
-            "ai" -> allEntries.filter { it.actor == ActorKind.AI }
-            "guarded" -> allEntries.filter {
+            "ai" -> allRetained.filter { it.actor == ActorKind.AI }
+            "guarded" -> allRetained.filter {
                 it.outcome == AuditOutcome.DENIED || it.outcome == AuditOutcome.DOWNGRADED
             }
-            else -> allEntries
-        }
+            else -> allRetained
+        }.take(100)
     }
 
     Column(
@@ -1462,22 +1584,34 @@ private fun AuditLogTab(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SolButton(label = "All (${allEntries.size})", inverted = filterMode == "all", onClick = { filterMode = "all" })
-                SolButton(label = "AI Only", inverted = filterMode == "ai", onClick = { filterMode = "ai" })
-                SolButton(label = "Guarded", inverted = filterMode == "guarded", onClick = { filterMode = "guarded" })
-            }
-            SolButton(label = "Refresh", inverted = false, onClick = onRefresh)
+            SolButton(
+                label = "All (${allRetained.size})",
+                variant = if (filterMode == "all") SolButtonVariant.SELECTED else SolButtonVariant.SECONDARY,
+                onClick = { filterMode = "all" },
+            )
+            SolButton(
+                label = "AI ($aiCount)",
+                variant = if (filterMode == "ai") SolButtonVariant.SELECTED else SolButtonVariant.SECONDARY,
+                onClick = { filterMode = "ai" },
+            )
+            SolButton(
+                label = "Guarded ($guardedCount)",
+                variant = if (filterMode == "guarded") SolButtonVariant.SELECTED else SolButtonVariant.SECONDARY,
+                onClick = { filterMode = "guarded" },
+            )
+            SolButton(label = "Refresh", variant = SolButtonVariant.SECONDARY, onClick = onRefresh)
         }
 
         if (filtered.isEmpty()) {
-            SolCard(title = "Audit Log Empty") {
+            SolCard(title = "No matching activity") {
                 Text(
-                    text = "Every AI and human bubble mutation is logged into the bounded 256-entry ring buffer here.",
+                    text = "Every AI and human workspace action is recorded in a local ${AuditRingBuffer.DEFAULT_CAPACITY}-entry history here.",
                     color = tokens.secondaryInk,
                     fontSize = 13.5.sp,
                 )
@@ -1485,7 +1619,7 @@ private fun AuditLogTab(
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(filtered, key = { it.seq }) { entry ->
                     AuditLogRow(entry = entry)
@@ -1498,17 +1632,36 @@ private fun AuditLogTab(
 @Composable
 private fun AuditLogRow(entry: AuditLogEntry) {
     val tokens = LocalSolTokens.current
+    var showDetails by remember(entry.seq) { mutableStateOf(false) }
     val timeStr = remember(entry.timestampEpochMs) {
-        SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(entry.timestampEpochMs))
+        SimpleDateFormat("h:mm:ss a", Locale.US).format(Date(entry.timestampEpochMs))
     }
-    val invertedBadge = entry.outcome == AuditOutcome.DENIED || entry.outcome == AuditOutcome.DOWNGRADED
+
+    val actorName = when (entry.actor) {
+        ActorKind.HUMAN -> "You"
+        ActorKind.SYSTEM -> "System"
+        ActorKind.AI -> entry.agentId?.takeIf { it.isNotBlank() } ?: "AI agent"
+    }
+    val outcomeTitle = when (entry.outcome) {
+        AuditOutcome.ALLOWED -> humanMethodSentence(actorName, entry.method, entry.targetSummary)
+        AuditOutcome.DOWNGRADED -> "Kept in the background"
+        AuditOutcome.DENIED -> "Blocked by your settings"
+        AuditOutcome.FAILED -> "Action couldn't complete"
+    }
+    val humanSubtitle = when (entry.outcome) {
+        AuditOutcome.DOWNGRADED, AuditOutcome.DENIED, AuditOutcome.FAILED -> {
+            entry.reason?.takeIf { it.isNotBlank() }
+                ?: humanMethodSentence(actorName, entry.method, entry.targetSummary)
+        }
+        AuditOutcome.ALLOWED -> entry.reason?.takeIf { it.isNotBlank() }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(tokens.ground, RoundedCornerShape(8.dp))
             .border(1.dp, tokens.hairline, RoundedCornerShape(8.dp))
-            .padding(10.dp),
+            .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(
@@ -1517,62 +1670,117 @@ private fun AuditLogRow(entry: AuditLogEntry) {
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "#${entry.seq}  $timeStr  ${entry.agentId ?: entry.actor.name.lowercase()}  ${entry.method}",
+                text = outcomeTitle,
                 color = tokens.maxInk,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
             )
-            Spacer(modifier = Modifier.width(8.dp))
-            Box(
-                modifier = Modifier
-                    .background(
-                        if (invertedBadge) tokens.maxInk else tokens.surface,
-                        RoundedCornerShape(4.dp),
-                    )
-                    .border(1.dp, tokens.strongBorder, RoundedCornerShape(4.dp))
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
-            ) {
-                Text(
-                    text = entry.outcome.name,
-                    color = if (invertedBadge) tokens.ground else tokens.primaryInk,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
+            AuditOutcomeBadge(outcome = entry.outcome)
         }
 
-        val detailLine = buildString {
-            entry.targetSummary?.let { append(it) }
-            entry.errorCode?.let {
-                if (isNotEmpty()) append(" · ")
-                append(it.name)
-            }
-            entry.reason?.takeIf { it.isNotBlank() }?.let {
-                if (isNotEmpty()) append(" · ")
-                append(it)
-            }
-        }
-        if (detailLine.isNotBlank()) {
+        if (!humanSubtitle.isNullOrBlank()) {
             Text(
-                text = detailLine,
+                text = humanSubtitle,
+                color = tokens.secondaryInk,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "$timeStr · $actorName",
                 color = tokens.secondaryInk,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.5.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = if (showDetails) "Hide details" else "Show details",
+                color = tokens.primaryInk,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier
+                    .clickable(role = Role.Button) { showDetails = !showDetails }
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+            )
+        }
+
+        if (showDetails) {
+            HorizontalDivider(thickness = 1.dp, color = tokens.hairline)
+            val rawDetail = buildString {
+                append("#${entry.seq} · ${entry.method}")
+                entry.targetSummary?.let { append("\nTarget: $it") }
+                entry.errorCode?.let { append("\nCode: ${it.name}") }
+                if (entry.requestedAutonomyTier != null || entry.effectiveAutonomyTier != null) {
+                    append("\nTier: ${entry.requestedAutonomyTier ?: "default"} -> ${entry.effectiveAutonomyTier ?: "n/a"}")
+                }
+            }
+            Text(
+                text = rawDetail,
+                color = tokens.secondaryInk,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
             )
         }
     }
 }
 
+/**
+ * Distinct monochrome outcome badges so DENIED, DOWNGRADED, ALLOWED, and FAILED are unmistakable
+ * at a glance on an 8-bit grayscale reflective display.
+ */
 @Composable
-private fun Dc1SetupChecklistTab(
+private fun AuditOutcomeBadge(outcome: AuditOutcome) {
+    val tokens = LocalSolTokens.current
+    val (label, bg, fg, borderWidth, borderColor) = when (outcome) {
+        AuditOutcome.DENIED -> BadgeSpec("✕ DENIED", tokens.maxInk, tokens.ground, 1.5f, tokens.maxInk)
+        AuditOutcome.DOWNGRADED -> BadgeSpec("↓ DOWNGRADED", tokens.surface, tokens.maxInk, 1.5f, tokens.strongBorder)
+        AuditOutcome.ALLOWED -> BadgeSpec("✓ ALLOWED", tokens.ground, tokens.secondaryInk, 1f, tokens.hairline)
+        AuditOutcome.FAILED -> BadgeSpec("! FAILED", tokens.surface, tokens.maxInk, 1.5f, tokens.maxInk)
+    }
+    Box(
+        modifier = Modifier
+            .background(bg, RoundedCornerShape(4.dp))
+            .border(borderWidth.dp, borderColor, RoundedCornerShape(4.dp))
+            .padding(horizontal = 7.dp, vertical = 3.dp),
+    ) {
+        Text(
+            text = label,
+            color = fg,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Bold,
+        )
+    }
+}
+
+private data class BadgeSpec(
+    val label: String,
+    val bg: androidx.compose.ui.graphics.Color,
+    val fg: androidx.compose.ui.graphics.Color,
+    val borderWidthDp: Float,
+    val borderColor: androidx.compose.ui.graphics.Color,
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SettingsAndSetupTab(
     status: Dc1SetupStatus,
+    anchorEdge: AnchorEdge,
+    autoTuck: Boolean,
+    highContrast: Boolean,
+    onAnchorEdgeSelected: (AnchorEdge) -> Unit,
+    onToggleAutoTuck: () -> Unit,
+    onToggleHighContrast: () -> Unit,
     onRefresh: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -1582,26 +1790,118 @@ private fun Dc1SetupChecklistTab(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        // Display & Rail Ergonomics (including persisted system-wide High Contrast)
+        item {
+            SolCard(title = "Display & Rail Ergonomics") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "High contrast",
+                            color = tokens.primaryInk,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Uses pure black ink (#000000) and 2dp borders across Console, Rail, Hover Peek, Reader, and Micro-Tools.",
+                            color = tokens.secondaryInk,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    SolSwitchButton(
+                        checked = highContrast,
+                        checkedLabel = "On",
+                        uncheckedLabel = "Off",
+                        onToggle = onToggleHighContrast,
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(thickness = 1.dp, color = tokens.hairline)
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Rail edge",
+                        color = tokens.primaryInk,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SolButton(
+                            label = "Left",
+                            variant = if (anchorEdge == AnchorEdge.LEFT) SolButtonVariant.SELECTED else SolButtonVariant.SECONDARY,
+                            onClick = { onAnchorEdgeSelected(AnchorEdge.LEFT) },
+                        )
+                        SolButton(
+                            label = "Right",
+                            variant = if (anchorEdge == AnchorEdge.RIGHT) SolButtonVariant.SELECTED else SolButtonVariant.SECONDARY,
+                            onClick = { onAnchorEdgeSelected(AnchorEdge.RIGHT) },
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Auto-tuck while writing",
+                            color = tokens.primaryInk,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Tucks the rail into a calm 12dp edge tab during deep reading or inking (never while hovering over the rail).",
+                            color = tokens.secondaryInk,
+                            fontSize = 12.5.sp,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    SolSwitchButton(
+                        checked = autoTuck,
+                        checkedLabel = "On",
+                        uncheckedLabel = "Off",
+                        onToggle = onToggleAutoTuck,
+                    )
+                }
+            }
+        }
+
+        // DC-1 System Readiness Checklist
         item {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Android 13 / Daylight DC-1 Readiness",
+                    text = "DC-1 System Permissions",
                     color = tokens.primaryInk,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
-                SolButton(label = "Refresh Checks", inverted = false, onClick = onRefresh)
+                SolButton(label = "Refresh", variant = SolButtonVariant.SECONDARY, onClick = onRefresh)
             }
         }
 
         item {
             SetupChecklistItemCard(
-                title = "1. Overlay Permission (SYSTEM_ALERT_WINDOW)",
-                description = "Required to render the monochrome Bubble Rail, Wacom Hover Peek, Link Reader, and Micro-Tool overlays.",
+                title = "1. Overlay Permission",
+                description = "Allows showing the monochrome Bubble Rail, Hover Peek, Reader, and Scratchpad overlays.",
                 granted = status.overlayGranted,
                 actionLabel = "Grant Overlay",
                 onAction = {
@@ -1616,10 +1916,10 @@ private fun Dc1SetupChecklistTab(
 
         item {
             SetupChecklistItemCard(
-                title = "2. Conversation Notification Listener",
-                description = "Tracks privacy-filtered active conversation threads (shortcutId, LocusId, unread count) without reading bodies.",
+                title = "2. Conversation Notifications",
+                description = "Tracks active chat threads (unread count & shortcut ID) without exposing message bodies in Strict Privacy.",
                 granted = status.notificationListenerEnabled,
-                actionLabel = "Open Notification Access",
+                actionLabel = "Notification Access",
                 onAction = {
                     safeStartActivity(
                         context,
@@ -1631,10 +1931,10 @@ private fun Dc1SetupChecklistTab(
 
         item {
             SetupChecklistItemCard(
-                title = "3. Workspace Accessibility Observer",
-                description = "Observes foreground app switches only (canRetrieveWindowContent=false; zero <16ms keyboard interception).",
+                title = "3. Workspace Observer",
+                description = "Observes foreground app switches only (zero keyboard interception or content scraping).",
                 granted = status.accessibilityEnabled,
-                actionLabel = "Open Accessibility",
+                actionLabel = "Accessibility Settings",
                 onAction = {
                     safeStartActivity(
                         context,
@@ -1647,7 +1947,7 @@ private fun Dc1SetupChecklistTab(
         item {
             SetupChecklistItemCard(
                 title = "4. Android 13 Freeform Multi-Window",
-                description = "Enables bounded Floating Cards & 4:3 Side Sheets for arbitrary Android apps (enable_freeform_support=${if (status.freeformEnabled) 1 else 0}, force_resizable=${if (status.forceResizableEnabled) 1 else 0}).\nADB: adb shell settings put global enable_freeform_support 1",
+                description = "Enables Floating Cards & Side Sheets for third-party apps (freeform=${if (status.freeformEnabled) 1 else 0}, force_resizable=${if (status.forceResizableEnabled) 1 else 0}).",
                 granted = status.freeformEnabled,
                 actionLabel = "Developer Options",
                 onAction = {
@@ -1674,7 +1974,7 @@ private fun SetupChecklistItemCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(10.dp),
         color = tokens.ground,
-        border = BorderStroke(if (granted) 1.dp else 1.5.dp, tokens.strongBorder),
+        border = BorderStroke(if (granted) 1.dp else 1.5.dp, if (granted) tokens.hairline else tokens.strongBorder),
         shadowElevation = 0.dp,
     ) {
         Column(
@@ -1695,16 +1995,13 @@ private fun SetupChecklistItemCard(
                 )
                 Box(
                     modifier = Modifier
-                        .background(
-                            if (granted) tokens.primaryInk else tokens.surface,
-                            RoundedCornerShape(6.dp),
-                        )
-                        .border(1.dp, tokens.strongBorder, RoundedCornerShape(6.dp))
+                        .background(if (granted) tokens.surface else tokens.ground, RoundedCornerShape(6.dp))
+                        .border(1.dp, if (granted) tokens.hairline else tokens.strongBorder, RoundedCornerShape(6.dp))
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                 ) {
                     Text(
-                        text = if (granted) "READY ✓" else "REQUIRED",
-                        color = if (granted) tokens.ground else tokens.primaryInk,
+                        text = if (granted) "READY ✓" else "ACTION NEEDED",
+                        color = if (granted) tokens.secondaryInk else tokens.maxInk,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
@@ -1719,11 +2016,23 @@ private fun SetupChecklistItemCard(
             )
             SolButton(
                 label = actionLabel,
-                inverted = !granted,
+                variant = if (!granted) SolButtonVariant.PRIMARY else SolButtonVariant.SECONDARY,
                 onClick = onAction,
             )
         }
     }
+}
+
+@Composable
+private fun SectionHeading(text: String) {
+    val tokens = LocalSolTokens.current
+    Text(
+        text = text,
+        color = tokens.secondaryInk,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(top = 4.dp),
+    )
 }
 
 @Composable
@@ -1736,7 +2045,7 @@ private fun SolCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
         color = tokens.ground,
-        border = BorderStroke(1.25.dp, tokens.strongBorder),
+        border = BorderStroke(if (tokens.highContrast) 2.dp else 1.dp, if (tokens.highContrast) tokens.strongBorder else tokens.hairline),
         shadowElevation = 0.dp,
     ) {
         Column(
@@ -1756,31 +2065,74 @@ private fun SolCard(
 }
 
 @Composable
-private fun MetricBox(
+private fun SolUnderlineTab(
     label: String,
-    value: String,
-    modifier: Modifier = Modifier,
+    selected: Boolean,
+    onClick: () -> Unit,
 ) {
     val tokens = LocalSolTokens.current
     Column(
-        modifier = modifier
-            .background(tokens.surface, RoundedCornerShape(8.dp))
-            .border(1.dp, tokens.hairline, RoundedCornerShape(8.dp))
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .selectable(
+                selected = selected,
+                role = Role.Tab,
+                onClick = onClick,
+            )
+            .padding(horizontal = 4.dp),
+        verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            text = value,
-            color = tokens.maxInk,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Text(
             text = label,
-            color = tokens.secondaryInk,
+            color = if (selected) tokens.maxInk else tokens.secondaryInk,
+            fontSize = 14.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            modifier = Modifier.padding(vertical = 10.dp),
+        )
+        Box(
+            modifier = Modifier
+                .width(36.dp)
+                .height(if (selected) 2.5.dp else 0.dp)
+                .background(tokens.maxInk),
+        )
+    }
+}
+
+@Composable
+private fun SolSwitchButton(
+    checked: Boolean,
+    checkedLabel: String,
+    uncheckedLabel: String,
+    onToggle: () -> Unit,
+) {
+    val tokens = LocalSolTokens.current
+    Box(
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .background(
+                color = if (checked) tokens.primaryInk else tokens.ground,
+                shape = RoundedCornerShape(24.dp),
+            )
+            .border(
+                width = if (tokens.highContrast) 2.dp else 1.5.dp,
+                color = tokens.strongBorder,
+                shape = RoundedCornerShape(24.dp),
+            )
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = { onToggle() },
+            )
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = if (checked) "✓ $checkedLabel" else uncheckedLabel,
+            color = if (checked) tokens.ground else tokens.primaryInk,
             fontFamily = FontFamily.Monospace,
-            fontSize = 10.5.sp,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
         )
     }
 }
@@ -1788,33 +2140,70 @@ private fun MetricBox(
 @Composable
 private fun SolButton(
     label: String,
-    inverted: Boolean,
+    variant: SolButtonVariant,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalSolTokens.current
+    val shape = RoundedCornerShape(10.dp)
+    val bgColor = when (variant) {
+        SolButtonVariant.PRIMARY -> tokens.primaryInk
+        SolButtonVariant.SELECTED -> tokens.surface
+        SolButtonVariant.SECONDARY -> tokens.ground
+        SolButtonVariant.DESTRUCTIVE_OUTLINE -> tokens.ground
+    }
+    val textColor = when (variant) {
+        SolButtonVariant.PRIMARY -> tokens.ground
+        SolButtonVariant.SELECTED -> tokens.maxInk
+        SolButtonVariant.SECONDARY -> tokens.primaryInk
+        SolButtonVariant.DESTRUCTIVE_OUTLINE -> tokens.maxInk
+    }
+    val borderColor = when (variant) {
+        SolButtonVariant.PRIMARY -> tokens.maxInk
+        SolButtonVariant.SELECTED -> tokens.maxInk
+        SolButtonVariant.SECONDARY -> if (tokens.highContrast) tokens.strongBorder else tokens.secondaryInk
+        SolButtonVariant.DESTRUCTIVE_OUTLINE -> tokens.maxInk
+    }
+    val borderWidth = when (variant) {
+        SolButtonVariant.SELECTED -> 2.dp
+        SolButtonVariant.PRIMARY -> 1.5.dp
+        SolButtonVariant.DESTRUCTIVE_OUTLINE -> 1.5.dp
+        SolButtonVariant.SECONDARY -> if (tokens.highContrast) 2.dp else 1.25.dp
+    }
+
+    val displayLabel = if (variant == SolButtonVariant.SELECTED) "✓ $label" else label
+
+    val baseMod = modifier
+        .heightIn(min = 48.dp)
+        .background(color = bgColor, shape = shape)
+
+    val borderedMod = if (variant == SolButtonVariant.DESTRUCTIVE_OUTLINE) {
+        baseMod.drawBehind {
+            drawRoundRect(
+                color = borderColor,
+                cornerRadius = CornerRadius(10.dp.toPx()),
+                style = Stroke(
+                    width = borderWidth.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 6f), 0f),
+                ),
+            )
+        }
+    } else {
+        baseMod.border(width = borderWidth, color = borderColor, shape = shape)
+    }
+
     Box(
-        modifier = modifier
-            .heightIn(min = 48.dp)
-            .background(
-                color = if (inverted) tokens.primaryInk else tokens.ground,
-                shape = RoundedCornerShape(10.dp),
-            )
-            .border(
-                width = 1.5.dp,
-                color = tokens.strongBorder,
-                shape = RoundedCornerShape(10.dp),
-            )
-            .clickable(onClick = onClick)
+        modifier = borderedMod
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = label,
-            color = if (inverted) tokens.ground else tokens.primaryInk,
+            text = displayLabel,
+            color = textColor,
             fontFamily = FontFamily.Monospace,
             fontSize = 12.5.sp,
-            fontWeight = FontWeight.Bold,
+            fontWeight = if (variant == SolButtonVariant.SECONDARY) FontWeight.Medium else FontWeight.Bold,
         )
     }
 }
@@ -1831,14 +2220,15 @@ private fun SolTextField(
             .fillMaxWidth()
             .heightIn(min = 48.dp)
             .background(tokens.surface, RoundedCornerShape(8.dp))
-            .border(1.25.dp, tokens.strongBorder, RoundedCornerShape(8.dp))
+            .border(if (tokens.highContrast) 2.dp else 1.25.dp, tokens.strongBorder, RoundedCornerShape(8.dp))
             .padding(horizontal = 12.dp, vertical = 12.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
         if (value.isEmpty()) {
             Text(
                 text = placeholder,
-                color = tokens.tertiaryInk,
+                // WCAG AA+ contrast: tokens.secondaryInk (--os-400, >7:1) instead of --os-300
+                color = tokens.secondaryInk,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 13.sp,
             )
@@ -1855,6 +2245,56 @@ private fun SolTextField(
             cursorBrush = SolidColor(tokens.maxInk),
             modifier = Modifier.fillMaxWidth(),
         )
+    }
+}
+
+private fun humanFocusLabel(mode: FocusMode): String = when (mode) {
+    FocusMode.OFF -> "Off"
+    FocusMode.READING -> "Reading"
+    FocusMode.WRITING -> "Writing"
+    FocusMode.DND -> "Do not disturb"
+}
+
+private fun humanRailState(state: RailState): String = when (state) {
+    RailState.EXPANDED_PILL -> "Expanded"
+    RailState.AUTO_TUCKED_TAB -> "Tucked on edge"
+    RailState.HIDDEN -> "Hidden"
+}
+
+private fun humanKindLabel(kind: BubbleKind): String = when (kind) {
+    BubbleKind.APP -> "App"
+    BubbleKind.CONVERSATION -> "Message"
+    BubbleKind.LINK -> "Article"
+    BubbleKind.MICRO_TOOL -> "Tool"
+}
+
+private fun humanAutonomyLabel(tier: AutonomyTier): String = when (tier) {
+    AutonomyTier.SILENT_STAGE -> "Save for later"
+    AutonomyTier.SUBTLE_NUDGE -> "Show indicator"
+    AutonomyTier.ACTIVE_PRESENT -> "Open on screen"
+}
+
+private fun humanPermissionLabel(level: AgentPermissionLevel): String = when (level) {
+    AgentPermissionLevel.READ_ONLY -> "View only"
+    AgentPermissionLevel.STAGE_ONLY -> "Can add items"
+    AgentPermissionLevel.FULL_CONTROL -> "Full control"
+}
+
+private fun humanMethodSentence(actor: String, method: String, target: String?): String {
+    val label = target?.takeIf { it.isNotBlank() }?.let { " \"$it\"" }.orEmpty()
+    return when {
+        method.contains("open_link") -> "$actor saved article$label"
+        method.contains("open_app") -> "$actor added app$label"
+        method.contains("open_conversation") -> "$actor pinned conversation$label"
+        method.contains("open_micro_tool") -> "$actor opened tool$label"
+        method.contains("preset") -> "$actor applied preset$label"
+        method.contains("dismiss") -> "$actor dismissed$label"
+        method.contains("clear_ai") -> "$actor cleared unpinned AI items"
+        method.contains("focus_mode") -> "$actor changed Focus mode"
+        method.contains("presentation") -> "$actor changed card view$label"
+        method.contains("pin") -> "$actor updated pin$label"
+        method.contains("permission") -> "$actor updated agent permissions"
+        else -> "$actor ran $method$label"
     }
 }
 
@@ -1920,7 +2360,6 @@ private fun safeStartActivity(context: Context, intent: Intent) {
     try {
         context.startActivity(intent)
     } catch (_: Exception) {
-        // Fallback if specific settings page isn't available on minimal AOSP image
         try {
             context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (_: Exception) {

@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "description": "Ready-to-paste MCP server config blocks for connecting AI assistants to Daylight DC-1 Sol:OS Bubbles via mcp/sol_bubbles_mcp.py. Replace <REPO_ROOT> with your absolute solos-bubbles clone path. Leave SOLOS_BUBBLES_TOKEN unset to auto-read files/controlplane_token over ADB, or set it explicitly.",
+  "claude_code": {
+    "targetFile": ".mcp.json (project) or ~/.claude.json (user)",
+    "config": {
+      "mcpServers": {
+        "solos-bubbles": {
+          "command": "python3",
+          "args": ["<REPO_ROOT>/mcp/sol_bubbles_mcp.py"],
+          "env": {
+            "SOLOS_BUBBLES_URL": "http://127.0.0.1:8765/v1/rpc",
+            "SOLOS_BUBBLES_AGENT_ID": "claude-code",
+            "SOLOS_BUBBLES_AUTO_ADB_FORWARD": "1"
+          }
+        }
+      }
+    }
+  },
+  "claude_desktop": {
+    "targetFile": "~/Library/Application Support/Claude/claude_desktop_config.json",
+    "config": {
+      "mcpServers": {
+        "solos-bubbles": {
+          "command": "python3",
+          "args": ["<REPO_ROOT>/mcp/sol_bubbles_mcp.py"],
+          "env": {
+            "SOLOS_BUBBLES_URL": "http://127.0.0.1:8765/v1/rpc",
+            "SOLOS_BUBBLES_AGENT_ID": "claude-desktop",
+            "SOLOS_BUBBLES_AUTO_ADB_FORWARD": "1"
+          }
+        }
+      }
+    }
+  },
+  "codex_cli": {
+    "targetFile": "~/.codex/config.toml (see TOML snippet in workflows/README.md)",
+    "config": {
+      "mcp_servers": {
+        "solos-bubbles": {
+          "command": "python3",
+          "args": ["<REPO_ROOT>/mcp/sol_bubbles_mcp.py"],
+          "env": {
+            "SOLOS_BUBBLES_URL": "http://127.0.0.1:8765/v1/rpc",
+            "SOLOS_BUBBLES_AGENT_ID": "codex-cli",
+            "SOLOS_BUBBLES_AUTO_ADB_FORWARD": "1"
+          }
+        }
+      }
+    }
+  },
+  "antigravity": {
+    "targetFile": "Antigravity MCP Servers settings (mcp_config.json)",
+    "config": {
+      "mcpServers": {
+        "solos-bubbles": {
+          "command": "python3",
+          "args": ["<REPO_ROOT>/mcp/sol_bubbles_mcp.py"],
+          "env": {
+            "SOLOS_BUBBLES_URL": "http://127.0.0.1:8765/v1/rpc",
+            "SOLOS_BUBBLES_AGENT_ID": "antigravity",
+            "SOLOS_BUBBLES_AUTO_ADB_FORWARD": "1"
+          }
+        }
+      }
+    }
+  }
+}

@@ -3,6 +3,7 @@ package com.daylight.solos.bubbles.bridge
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
+import java.net.URI
 
 /**
  * Payload emitted by [LinkInterceptActivity] when a human taps a link (`ACTION_VIEW`) or shares
@@ -20,9 +21,9 @@ data class InterceptedLink(
  * Transparent Flynx-style link interceptor Activity (`Theme.Translucent.NoTitleBar`).
  *
  * Captures `ACTION_VIEW` (`http`/`https`) and `ACTION_SEND` (`text/plain` URL extraction),
- * immediately emits the URL to the control plane (`ACTION_STAGE_LINK`) so it stages quietly into
- * `collapsed_dock` with `LinkLoadState.QUEUED`, and exits via `finish()` + zero transition
- * (`overridePendingTransition(0, 0)`) so the user never loses focus in their reading app.
+ * immediately emits the normalized URL to the control plane (`ACTION_STAGE_LINK`) so it stages
+ * quietly into `collapsed_dock` with `LinkLoadState.QUEUED`, and exits via `finish()` + zero
+ * transition (`overridePendingTransition(0, 0)`) so the user never loses focus in their reading app.
  */
 class LinkInterceptActivity : Activity() {
 
@@ -45,8 +46,8 @@ class LinkInterceptActivity : Activity() {
                 onLinkIntercepted?.invoke(intercepted) ?: false
             }.getOrDefault(false)
 
-            // 2. Otherwise dispatch explicit Intent(ACTION_STAGE_LINK) to BubblesControlPlaneService
-            //    without creating a compile-time dependency on controlplane internals.
+            // 2. Otherwise dispatch explicit Intent(ACTION_STAGE_LINK) directly to
+            //    BubblesControlPlaneService without creating a compile-time dependency.
             if (!handledInProcess) {
                 dispatchToControlPlaneService(intercepted)
             }
@@ -73,16 +74,6 @@ class LinkInterceptActivity : Activity() {
         if (!started) {
             runCatching { startForegroundService(serviceIntent) }
         }
-
-        // Also emit an explicit package-scoped broadcast for any decoupled listeners.
-        val broadcast = Intent(ACTION_STAGE_LINK).apply {
-            setPackage(packageName)
-            putExtra(EXTRA_URL, intercepted.url)
-            putExtra(EXTRA_SOURCE_ACTION, intercepted.sourceAction)
-            intercepted.sharedTitle?.let { putExtra(EXTRA_TITLE, it) }
-            intercepted.referrerPackage?.let { putExtra(EXTRA_REFERRER_PACKAGE, it) }
-        }
-        runCatching { sendBroadcast(broadcast) }
     }
 
     companion object {
@@ -100,7 +91,7 @@ class LinkInterceptActivity : Activity() {
             "com.daylight.solos.bubbles.controlplane.BubblesControlPlaneService"
 
         private val URL_REGEX = Regex("""https?://[^\s<>"{}|\\^`\[\]]+""", RegexOption.IGNORE_CASE)
-        private val TRAILING_PUNCTUATION = charArrayOf('.', ',', ';', ':', '!', '?', ')', ']', '"', '\'')
+        private val SIMPLE_TRAILING_PUNCTUATION = setOf('.', ',', ';', ':', '!', '?', '"', '\'')
 
         /**
          * Optional in-process listener wired by `BubblesControlPlaneService` for sub-millisecond
@@ -114,13 +105,7 @@ class LinkInterceptActivity : Activity() {
             return when (intent.action) {
                 Intent.ACTION_VIEW -> {
                     val data = intent.dataString?.trim() ?: return null
-                    if (data.startsWith("http://", ignoreCase = true) ||
-                        data.startsWith("https://", ignoreCase = true)
-                    ) {
-                        data
-                    } else {
-                        null
-                    }
+                    normalizeHttpUrl(data)
                 }
                 Intent.ACTION_SEND -> {
                     val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
@@ -132,11 +117,65 @@ class LinkInterceptActivity : Activity() {
             }
         }
 
+        /**
+         * Extracts the first valid HTTP/HTTPS URL from shared text while preserving balanced
+         * parentheses (e.g. `https://en.wikipedia.org/wiki/Kotlin_(programming_language)`).
+         */
         fun extractFirstHttpUrl(text: String): String? {
             val raw = URL_REGEX.find(text)?.value ?: return null
-            return raw.trimEnd(*TRAILING_PUNCTUATION).takeIf {
-                it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+            val trimmed = trimTrailingSentencePunctuation(raw)
+            return normalizeHttpUrl(trimmed)
+        }
+
+        /**
+         * Validates and normalizes an HTTP/HTTPS URL: lowercases scheme & host while preserving
+         * case-sensitive path/query semantics and requiring a non-blank host.
+         */
+        fun normalizeHttpUrl(rawUrl: String): String? {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) return null
+            val schemeIdx = trimmed.indexOf("://")
+            if (schemeIdx <= 0) return null
+            val scheme = trimmed.substring(0, schemeIdx).lowercase()
+            if (scheme != "http" && scheme != "https") return null
+
+            val rest = trimmed.substring(schemeIdx + 3)
+            if (rest.isBlank()) return null
+
+            val slashIdx = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+            val authority = if (slashIdx >= 0) rest.substring(0, slashIdx) else rest
+            val suffix = if (slashIdx >= 0) rest.substring(slashIdx) else ""
+            if (authority.isBlank()) return null
+
+            val normalized = "$scheme://${authority.lowercase()}$suffix"
+            val parsedHost = runCatching { URI(normalized).host }.getOrNull()
+                ?: authority.substringAfter('@').substringBefore(':').lowercase()
+            if (parsedHost.isBlank() || parsedHost.contains(' ')) return null
+            return normalized
+        }
+
+        private fun trimTrailingSentencePunctuation(candidate: String): String {
+            var end = candidate.length
+            while (end > 0) {
+                val ch = candidate[end - 1]
+                when {
+                    ch in SIMPLE_TRAILING_PUNCTUATION -> end--
+                    ch == ')' -> {
+                        val sub = candidate.substring(0, end)
+                        val opens = sub.count { it == '(' }
+                        val closes = sub.count { it == ')' }
+                        if (closes > opens) end-- else break
+                    }
+                    ch == ']' -> {
+                        val sub = candidate.substring(0, end)
+                        val opens = sub.count { it == '[' }
+                        val closes = sub.count { it == ']' }
+                        if (closes > opens) end-- else break
+                    }
+                    else -> break
+                }
             }
+            return candidate.substring(0, end)
         }
     }
 }

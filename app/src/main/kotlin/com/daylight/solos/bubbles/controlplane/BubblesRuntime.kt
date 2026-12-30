@@ -9,43 +9,34 @@ import com.daylight.solos.bubbles.core.model.ErrorCode
 import com.daylight.solos.bubbles.core.rpc.BubblesJson
 import com.daylight.solos.bubbles.core.rpc.RpcDispatcher
 import com.daylight.solos.bubbles.core.rpc.RpcError
+import com.daylight.solos.bubbles.core.rpc.RpcId
 import com.daylight.solos.bubbles.core.rpc.RpcRequest
 import com.daylight.solos.bubbles.core.rpc.RpcResponse
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Process-wide singleton service locator for the Sol:OS Bubbles Control Plane.
+ * Process-wide service facade backed strictly by the single authoritative [WorkspaceRepository].
  *
  * Ensures [BubblesControlPlaneService], `BubblesSettingsActivity`, `LinkInterceptActivity`,
- * `BubbleNotificationListenerService`, `WorkspaceAccessibilityService`, and
- * `BubblesQuickSettingsTileService` all share the exact same live [BubbleStateEngine] and
- * [WorkspaceEventBus] instance without circular dependencies.
+ * `BubbleNotificationListenerService`, `WorkspaceAccessibilityService`, `AdbBroadcastReceiver`,
+ * and `BubblesQuickSettingsTileService` all share the exact same live [BubbleStateEngine],
+ * durable persistence, and [WorkspaceEventBus] instance without split-brain state or orphaned hooks.
  */
 object BubblesRuntime {
 
-    val engine: BubbleStateEngine by lazy { BubbleStateEngine() }
-    val eventBus: WorkspaceEventBus by lazy { WorkspaceEventBus(engine) }
-    private val fallbackDispatcher: RpcDispatcher by lazy { RpcDispatcher(engine) }
+    val engine: BubbleStateEngine get() = WorkspaceRepository.engine
+    val eventBus: WorkspaceEventBus get() = WorkspaceRepository.eventBus
+    val authManager: ControlPlaneAuthManager get() = WorkspaceRepository.authManager
 
-    private val _isServiceRunning = MutableStateFlow(false)
-    val isServiceRunning: StateFlow<Boolean> = _isServiceRunning.asStateFlow()
+    private val fallbackDispatcher: RpcDispatcher by lazy { RpcDispatcher(WorkspaceRepository.engine) }
 
-    private val _isOverlayRunning = MutableStateFlow(false)
-    val isOverlayRunning: StateFlow<Boolean> = _isOverlayRunning.asStateFlow()
-
-    private val _railAnchorEdge = MutableStateFlow(AnchorEdge.RIGHT)
-    val railAnchorEdge: StateFlow<AnchorEdge> = _railAnchorEdge.asStateFlow()
-
-    private val _autoTuckEnabled = MutableStateFlow(true)
-    val autoTuckEnabled: StateFlow<Boolean> = _autoTuckEnabled.asStateFlow()
-
-    private val _defaultAutonomyTier = MutableStateFlow(AutonomyTier.SILENT_STAGE)
-    val defaultAutonomyTier: StateFlow<AutonomyTier> = _defaultAutonomyTier.asStateFlow()
-
-    private val _privacyFilterEnabled = MutableStateFlow(true)
-    val privacyFilterEnabled: StateFlow<Boolean> = _privacyFilterEnabled.asStateFlow()
+    val isServiceRunning: StateFlow<Boolean> get() = WorkspaceRepository.isServiceRunning
+    val isOverlayRunning: StateFlow<Boolean> get() = WorkspaceRepository.isOverlayRunning
+    val railAnchorEdge: StateFlow<AnchorEdge> get() = WorkspaceRepository.railAnchorEdge
+    val autoTuckEnabled: StateFlow<Boolean> get() = WorkspaceRepository.autoTuckEnabled
+    val defaultAutonomyTier: StateFlow<AutonomyTier> get() = WorkspaceRepository.defaultAutonomyTier
+    val privacyFilterEnabled: StateFlow<Boolean> get() = WorkspaceRepository.strictPrivacy
+    val highContrast: StateFlow<Boolean> get() = WorkspaceRepository.highContrast
 
     @Volatile
     var rpcExecutor: ((RpcRequest) -> RpcResponse)? = null
@@ -57,12 +48,6 @@ object BubblesRuntime {
     var onStageLinkUrl: ((url: String, title: String?, reason: String?) -> Unit)? = null
 
     @Volatile
-    var onBubbleExpandRequested: ((bubbleId: String) -> Unit)? = null
-
-    @Volatile
-    var onBubbleHibernateRequested: ((bubbleId: String) -> Unit)? = null
-
-    @Volatile
     var onRailAnchorEdgeChanged: ((AnchorEdge) -> Unit)? = null
 
     @Volatile
@@ -72,41 +57,55 @@ object BubblesRuntime {
     var onPrivacyFilterChanged: ((Boolean) -> Unit)? = null
 
     @Volatile
-    var lastRpcResponseJson: String? = null
+    var onHighContrastChanged: ((Boolean) -> Unit)? = null
+
+    fun ensureInitialized(context: Context) {
+        WorkspaceRepository.initialize(context)
+    }
 
     fun setServiceRunning(running: Boolean) {
-        _isServiceRunning.value = running
+        WorkspaceRepository.setServiceRunning(running)
     }
 
     fun setOverlayRunning(running: Boolean) {
-        _isOverlayRunning.value = running
+        WorkspaceRepository.setOverlayRunning(running)
     }
 
     fun setRailAnchorEdge(edge: AnchorEdge) {
-        _railAnchorEdge.value = edge
+        WorkspaceRepository.setRailAnchorEdge(edge)
         onRailAnchorEdgeChanged?.invoke(edge)
     }
 
     fun setAutoTuckEnabled(enabled: Boolean) {
-        _autoTuckEnabled.value = enabled
+        WorkspaceRepository.setAutoTuckEnabled(enabled)
         onAutoTuckChanged?.invoke(enabled)
     }
 
     fun setDefaultAutonomyTier(tier: AutonomyTier) {
-        _defaultAutonomyTier.value = tier
+        WorkspaceRepository.setDefaultAutonomyTier(tier)
     }
 
     fun setPrivacyFilterEnabled(enabled: Boolean) {
-        _privacyFilterEnabled.value = enabled
+        WorkspaceRepository.setStrictPrivacy(enabled)
         onPrivacyFilterChanged?.invoke(enabled)
+    }
+
+    fun setHighContrast(enabled: Boolean) {
+        WorkspaceRepository.setHighContrast(enabled)
+        onHighContrastChanged?.invoke(enabled)
     }
 
     fun executeRpc(request: RpcRequest): RpcResponse {
         val executor = rpcExecutor
-        if (executor != null) {
-            return executor(request)
+        val response = if (executor != null) {
+            executor(request)
+        } else {
+            fallbackDispatcher.dispatch(request)
         }
-        return fallbackDispatcher.dispatch(request)
+        if (response.ok) {
+            WorkspaceRepository.schedulePersist(immediate = false)
+        }
+        return response
     }
 
     fun dispatchRpcRaw(rawPayload: String): String {
@@ -114,7 +113,7 @@ object BubblesRuntime {
             BubblesJson.decodeFromString(RpcRequest.serializer(), rawPayload)
         }.getOrElse { err ->
             val resp = RpcResponse(
-                id = "invalid",
+                id = RpcId.INVALID,
                 ok = false,
                 error = RpcError(
                     ErrorCode.INVALID_ARGUMENT,
@@ -124,12 +123,11 @@ object BubblesRuntime {
             return BubblesJson.encodeToString(RpcResponse.serializer(), resp)
         }
         val response = executeRpc(request)
-        val encoded = BubblesJson.encodeToString(RpcResponse.serializer(), response)
-        lastRpcResponseJson = encoded
-        return encoded
+        return BubblesJson.encodeToString(RpcResponse.serializer(), response)
     }
 
     fun startOverlay(context: Context) {
+        ensureInitialized(context)
         val intent = Intent(context, BubblesControlPlaneService::class.java).apply {
             action = BubblesControlPlaneService.ACTION_START_OVERLAY
         }
@@ -137,6 +135,7 @@ object BubblesRuntime {
     }
 
     fun stopOverlay(context: Context) {
+        ensureInitialized(context)
         val intent = Intent(context, BubblesControlPlaneService::class.java).apply {
             action = BubblesControlPlaneService.ACTION_STOP_OVERLAY
         }
@@ -144,8 +143,9 @@ object BubblesRuntime {
     }
 
     fun toggleRail(context: Context) {
+        ensureInitialized(context)
         val direct = onToggleRail
-        if (direct != null && _isServiceRunning.value) {
+        if (direct != null && isServiceRunning.value) {
             direct()
             return
         }
@@ -161,8 +161,9 @@ object BubblesRuntime {
         title: String? = null,
         reason: String? = "Intercepted link",
     ) {
+        ensureInitialized(context)
         val direct = onStageLinkUrl
-        if (direct != null && _isServiceRunning.value) {
+        if (direct != null && isServiceRunning.value) {
             direct(url, title, reason)
             return
         }

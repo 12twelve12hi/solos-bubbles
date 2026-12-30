@@ -15,6 +15,7 @@ import android.widget.FrameLayout
 import com.daylight.solos.bubbles.bridge.ActiveConversationNotification
 import com.daylight.solos.bubbles.bridge.BubbleNotificationListenerService
 import com.daylight.solos.bubbles.bridge.BubblesQuickSettingsTileService
+import com.daylight.solos.bubbles.bridge.ConversationLaunchOutcome
 import com.daylight.solos.bubbles.bridge.ConversationNotificationListener
 import com.daylight.solos.bubbles.bridge.ConversationTargetResolver
 import com.daylight.solos.bubbles.bridge.ExtractedArticle
@@ -25,6 +26,7 @@ import com.daylight.solos.bubbles.bridge.LinkPreloadListener
 import com.daylight.solos.bubbles.bridge.LinkPreloadPool
 import com.daylight.solos.bubbles.bridge.QuickSettingsTileDelegate
 import com.daylight.solos.bubbles.bridge.QuickSettingsTileSnapshot
+import com.daylight.solos.bubbles.bridge.ReaderBlockKind
 import com.daylight.solos.bubbles.bridge.WorkspaceAccessibilityService
 import com.daylight.solos.bubbles.bridge.WorkspaceObserverListener
 import com.daylight.solos.bubbles.bridge.WorkspaceShortcut
@@ -37,6 +39,7 @@ import com.daylight.solos.bubbles.core.model.BubbleState
 import com.daylight.solos.bubbles.core.model.FocusMode
 import com.daylight.solos.bubbles.core.model.ForegroundAppMetadata
 import com.daylight.solos.bubbles.core.model.LinkLoadState
+import com.daylight.solos.bubbles.core.model.MicroToolType
 import com.daylight.solos.bubbles.core.model.PinPolicy
 import com.daylight.solos.bubbles.core.model.PresentationMode
 import com.daylight.solos.bubbles.core.model.RailState
@@ -55,32 +58,37 @@ import com.daylight.solos.bubbles.ui.LinkReaderListener
 import com.daylight.solos.bubbles.ui.LinkReaderOverlay
 import com.daylight.solos.bubbles.ui.MicroToolListener
 import com.daylight.solos.bubbles.ui.MicroToolOverlay
+import com.daylight.solos.bubbles.ui.ReaderBlock as UiReaderBlock
+import com.daylight.solos.bubbles.ui.ReaderBlockType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Persistent low-overhead foreground orchestration service for the Sol:OS Bubbles System on DC-1.
  *
  * Wires together:
- *  - `:core-state`: [BubbleStateEngine] + [RpcDispatcher] (via [BubblesRuntime])
- *  - `bridge/`: [FreeformTaskLauncher], [ConversationTargetResolver], [LinkPreloadPool],
- *    [LinkInterceptActivity], [BubbleNotificationListenerService], [WorkspaceAccessibilityService],
+ *  - `controlplane/`: [WorkspaceRepository] (single authoritative engine + durable persistence +
+ *    bearer auth), [LocalHttpControlServer] (`127.0.0.1:8765`), and [WorkspaceEventBus]
+ *  - `bridge/`: [FreeformTaskLauncher] (truthful freeform verification + task cleanup),
+ *    [ConversationTargetResolver] (full selector & tier fallthrough), [LinkPreloadPool]
+ *    (single generation-safe scheduler + renderer-crash safety), [LinkInterceptActivity],
+ *    [BubbleNotificationListenerService], [WorkspaceAccessibilityService],
  *    [BubblesQuickSettingsTileService]
  *  - `ui/`: [BubbleRailOverlay], [HoverPeekTooltip], [LinkReaderOverlay], [MicroToolOverlay],
- *    [BubblesUiRegistry]
- *  - `controlplane/`: [LocalHttpControlServer] (`127.0.0.1:8765`) + [WorkspaceEventBus]
- *
- * Strictly enforces aggressive hibernation whenever any bubble transitions to `COLLAPSED_DOCK`
- * or `OVERFLOW` so MT8781 idle CPU & battery overhead stays near zero.
+ *    [BubblesUiRegistry] (system-wide High Contrast, Strict Privacy, local Scratchpad notes)
  */
 class BubblesControlPlaneService : Service() {
 
-    private val engine: BubbleStateEngine get() = BubblesRuntime.engine
-    private val eventBus: WorkspaceEventBus get() = BubblesRuntime.eventBus
+    private val engine: BubbleStateEngine get() = WorkspaceRepository.engine
+    private val eventBus: WorkspaceEventBus get() = WorkspaceRepository.eventBus
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private lateinit var freeformLauncher: FreeformTaskLauncher
@@ -95,20 +103,25 @@ class BubblesControlPlaneService : Service() {
     private lateinit var microToolOverlay: MicroToolOverlay
 
     private val previousBubbles = mutableMapOf<String, BubbleState>()
+    private val bubbleTaskJobs = ConcurrentHashMap<String, Job>()
+    private val _railOccupiedWidthDp = MutableStateFlow(0)
     private var lastTileSignature: String = ""
 
     private val workspaceObserver = object : WorkspaceObserverListener {
         override fun onForegroundAppChanged(app: ForegroundAppMetadata) {
             val geom = freeformLauncher.currentDisplayGeometry()
-            engine.updateEnvironment(
-                foregroundApp = app,
-                orientation = geom.orientation,
-                viewport = geom.toViewportMetrics(),
-            )
+            engine.patchEnvironment {
+                copy(
+                    foregroundApp = app,
+                    orientation = geom.orientation,
+                    viewport = geom.toViewportMetrics(),
+                )
+            }
         }
 
         override fun onImeWindowChanged(imeVisible: Boolean) {
-            engine.updateEnvironment(typingActive = imeVisible)
+            // Atomic single-field setter: never overwrites concurrent human focusMode changes.
+            engine.setTypingActive(imeVisible)
         }
     }
 
@@ -125,23 +138,37 @@ class BubblesControlPlaneService : Service() {
 
     private val notificationListener = object : ConversationNotificationListener {
         override fun onConversationUpdated(conversation: ActiveConversationNotification) {
-            val matching = engine.listBubbles().firstOrNull { b ->
-                b.kind == BubbleKind.CONVERSATION &&
-                    b.target.packageName == conversation.packageName &&
-                    (
-                        b.target.conversationKey == conversation.notificationKey ||
-                            (conversation.shortcutId != null && b.target.shortcutId == conversation.shortcutId) ||
-                            (conversation.locusId != null && b.target.locusId == conversation.locusId)
-                        )
-            } ?: return
-            engine.updateStatus(
-                bubbleId = matching.id,
-                statusGlyph = if (conversation.unreadCount > 0) StatusGlyph.UNREAD_COUNT else StatusGlyph.IDLE,
-                unreadCount = conversation.unreadCount,
-                shortCaption = conversation.previewSnippet,
-                actor = ActorKind.SYSTEM,
-            )
+            syncConversationNotification(conversation)
         }
+
+        override fun onSnapshotReconciled(active: List<ActiveConversationNotification>) {
+            for (conv in active) {
+                syncConversationNotification(conv)
+            }
+        }
+    }
+
+    private fun syncConversationNotification(conversation: ActiveConversationNotification) {
+        val matching = engine.listBubbles().firstOrNull { b ->
+            b.kind == BubbleKind.CONVERSATION &&
+                b.target.packageName == conversation.packageName &&
+                (
+                    b.target.conversationKey == conversation.notificationKey ||
+                        (conversation.shortcutId != null && b.target.shortcutId == conversation.shortcutId) ||
+                        (conversation.bubbleShortcutId != null && b.target.shortcutId == conversation.bubbleShortcutId) ||
+                        (conversation.locusId != null && b.target.locusId == conversation.locusId)
+                    )
+        } ?: return
+
+        val strict = WorkspaceRepository.strictPrivacy.value
+        engine.updateStatus(
+            bubbleId = matching.id,
+            statusGlyph = if (conversation.unreadCount > 0) StatusGlyph.UNREAD_COUNT else StatusGlyph.IDLE,
+            unreadCount = conversation.unreadCount,
+            shortCaption = if (strict) null else conversation.previewSnippet,
+            clearCaption = strict,
+            actor = ActorKind.SYSTEM,
+        )
     }
 
     private val linkPreloadListener = LinkPreloadListener { bubbleId, link, article, errorMessage ->
@@ -154,10 +181,12 @@ class BubblesControlPlaneService : Service() {
             finalUrl = article?.finalUrl ?: link.finalUrl,
             readingTimeMin = article?.readingTimeMin ?: link.readingTimeMin,
             readerMode = link.readerMode,
+            actor = ActorKind.SYSTEM,
         ).value ?: return@LinkPreloadListener
 
-        if (updated.presentation == PresentationMode.EXPANDED_FLOATING ||
-            updated.presentation == PresentationMode.EXPANDED_SIDE_SHEET
+        if (BubblesRuntime.isOverlayRunning.value &&
+            (updated.presentation == PresentationMode.EXPANDED_FLOATING ||
+                updated.presentation == PresentationMode.EXPANDED_SIDE_SHEET)
         ) {
             linkReaderOverlay.updateArticle(updated, buildArticleContent(updated, article, errorMessage))
         }
@@ -165,19 +194,7 @@ class BubblesControlPlaneService : Service() {
 
     private val railListener = object : BubbleRailOverlay.Listener {
         override fun onBubbleClicked(bubble: BubbleState) {
-            val isExpanded = bubble.presentation == PresentationMode.EXPANDED_FLOATING ||
-                bubble.presentation == PresentationMode.EXPANDED_SIDE_SHEET
-            val nextMode = if (isExpanded) {
-                PresentationMode.COLLAPSED_DOCK
-            } else {
-                PresentationMode.EXPANDED_FLOATING
-            }
-            engine.setPresentation(
-                bubbleId = bubble.id,
-                presentation = nextMode,
-                actor = ActorKind.HUMAN,
-                reason = if (isExpanded) "Collapsed from rail" else "Expanded from rail",
-            )
+            toggleBubbleExpansion(bubble, reasonPrefix = "rail")
         }
 
         override fun onBubbleLongPressed(bubble: BubbleState) {
@@ -187,6 +204,16 @@ class BubblesControlPlaneService : Service() {
                 PinPolicy.PERSISTENT -> PinPolicy.EPHEMERAL
             }
             engine.updatePinPolicy(bubble.id, nextPolicy, ActorKind.HUMAN)
+            WorkspaceRepository.schedulePersist(immediate = true)
+        }
+
+        override fun onBubblePinToggled(bubble: BubbleState, nextPolicy: PinPolicy) {
+            engine.updatePinPolicy(bubble.id, nextPolicy, ActorKind.HUMAN)
+            WorkspaceRepository.schedulePersist(immediate = true)
+        }
+
+        override fun onBubbleDockToggled(bubble: BubbleState) {
+            toggleBubbleExpansion(bubble, reasonPrefix = "accessibility action")
         }
 
         override fun onBubbleDismissed(bubble: BubbleState) {
@@ -196,6 +223,11 @@ class BubblesControlPlaneService : Service() {
                 recordUserVeto = true,
                 reason = "Dismissed from Bubble Rail",
             )
+            WorkspaceRepository.schedulePersist(immediate = true)
+        }
+
+        override fun onBubbleUndoDismiss(bubble: BubbleState) {
+            restoreDismissedBubble(bubble)
         }
 
         override fun onRailStateChanged(railState: RailState) {
@@ -206,8 +238,17 @@ class BubblesControlPlaneService : Service() {
             BubblesRuntime.setRailAnchorEdge(anchorEdge)
         }
 
+        override fun onRailBoundsChanged(occupiedWidthDp: Int, anchorEdge: AnchorEdge, railState: RailState) {
+            _railOccupiedWidthDp.value = if (railState == RailState.HIDDEN || !BubblesRuntime.isOverlayRunning.value) {
+                0
+            } else {
+                occupiedWidthDp.coerceAtLeast(0)
+            }
+        }
+
         override fun onClearAiClicked() {
-            engine.clearAiStaged(agentId = null, includePinned = false)
+            engine.clearAiStagedResult(actor = ActorKind.HUMAN, includePinned = false)
+            WorkspaceRepository.schedulePersist(immediate = true)
         }
 
         override fun onTapOutsideExpanded() {
@@ -215,7 +256,8 @@ class BubblesControlPlaneService : Service() {
         }
 
         override fun onStylusHoverChanged(active: Boolean, hoveredBubble: BubbleState?) {
-            engine.updateEnvironment(stylusActive = active)
+            // Hovering over the Bubble Rail is tracked locally inside BubbleRailOverlay (`hoveringRail`)
+            // and must NOT assert global inking (`stylusActive`), which would conflict with hover-peek.
         }
 
         override fun onOpenSettingsClicked() {
@@ -226,10 +268,94 @@ class BubblesControlPlaneService : Service() {
         }
     }
 
+    private fun toggleBubbleExpansion(bubble: BubbleState, reasonPrefix: String) {
+        val isExpanded = isExpandedPresentation(bubble.presentation)
+        val nextMode = if (isExpanded) {
+            PresentationMode.COLLAPSED_DOCK
+        } else {
+            PresentationMode.EXPANDED_FLOATING
+        }
+        engine.setPresentation(
+            bubbleId = bubble.id,
+            presentation = nextMode,
+            actor = ActorKind.HUMAN,
+            reason = if (isExpanded) "Collapsed from $reasonPrefix" else "Expanded from $reasonPrefix",
+        )
+    }
+
+    private fun restoreDismissedBubble(bubble: BubbleState) {
+        engine.clearVeto(bubble.target.canonicalKey())
+        when (bubble.kind) {
+            BubbleKind.LINK -> {
+                val link = bubble.target.link ?: return
+                engine.openLink(
+                    url = link.url,
+                    readerMode = link.readerMode,
+                    label = bubble.label,
+                    title = link.title,
+                    domain = link.domain,
+                    actor = ActorKind.HUMAN,
+                    reason = "Undo rail dismissal",
+                    requestedPresentation = PresentationMode.COLLAPSED_DOCK,
+                    pinPolicy = bubble.pinPolicy,
+                    geometry = bubble.geometry,
+                )
+            }
+            BubbleKind.CONVERSATION -> {
+                val pkg = bubble.target.packageName
+                if (pkg.isBlank()) return
+                engine.openConversation(
+                    packageName = pkg,
+                    shortcutId = bubble.target.shortcutId,
+                    locusId = bubble.target.locusId,
+                    conversationKey = bubble.target.conversationKey,
+                    intentUri = bubble.target.intentUri,
+                    contactName = bubble.label,
+                    label = bubble.label,
+                    actor = ActorKind.HUMAN,
+                    reason = "Undo rail dismissal",
+                    requestedPresentation = PresentationMode.COLLAPSED_DOCK,
+                    pinPolicy = bubble.pinPolicy,
+                    geometry = bubble.geometry,
+                )
+            }
+            BubbleKind.MICRO_TOOL -> {
+                val spec = bubble.microToolSpec ?: return
+                engine.openMicroTool(
+                    microToolSpec = spec,
+                    label = bubble.label,
+                    id = bubble.id,
+                    monochromeIcon = bubble.monochromeIcon,
+                    actor = ActorKind.HUMAN,
+                    reason = "Undo rail dismissal",
+                    requestedPresentation = PresentationMode.COLLAPSED_DOCK,
+                    pinPolicy = bubble.pinPolicy,
+                    geometry = bubble.geometry,
+                )
+            }
+            BubbleKind.APP -> {
+                engine.openOrStageBubble(
+                    id = bubble.id,
+                    kind = BubbleKind.APP,
+                    target = bubble.target,
+                    label = bubble.label,
+                    monochromeIcon = bubble.monochromeIcon,
+                    actor = ActorKind.HUMAN,
+                    reason = "Undo rail dismissal",
+                    requestedPresentation = PresentationMode.COLLAPSED_DOCK,
+                    pinPolicy = bubble.pinPolicy,
+                    geometry = bubble.geometry,
+                )
+            }
+        }
+        WorkspaceRepository.schedulePersist(immediate = true)
+    }
+
     private val linkReaderListener = object : LinkReaderListener {
         override fun onToggleReaderMode(bubbleId: String, readerMode: Boolean) {
             val current = engine.getBubble(bubbleId) ?: return
             val link = current.target.link ?: return
+            linkPreloadPool.syncReaderMode(bubbleId, readerMode)
             if (readerMode) {
                 linkPreloadPool.detachWebView(bubbleId, hibernateAfterDetach = true)
             }
@@ -237,6 +363,7 @@ class BubblesControlPlaneService : Service() {
                 bubbleId = bubbleId,
                 loadState = link.loadState,
                 readerMode = readerMode,
+                actor = ActorKind.HUMAN,
             )
         }
 
@@ -249,18 +376,26 @@ class BubblesControlPlaneService : Service() {
             )
         }
 
-        override fun onOpenExternalBrowser(bubbleId: String, url: String) {
-            linkPreloadPool.openInExternalBrowser(url)
-            engine.setPresentation(
-                bubbleId = bubbleId,
-                presentation = PresentationMode.COLLAPSED_DOCK,
-                actor = ActorKind.HUMAN,
-                reason = "Opened in external browser",
-            )
+        override fun onOpenExternalBrowser(bubbleId: String, url: String): Boolean {
+            val opened = linkPreloadPool.openInExternalBrowser(url)
+            if (opened) {
+                engine.setPresentation(
+                    bubbleId = bubbleId,
+                    presentation = PresentationMode.COLLAPSED_DOCK,
+                    actor = ActorKind.HUMAN,
+                    reason = "Opened in external browser",
+                )
+            }
+            return opened
+        }
+
+        override fun onRetryLoad(bubbleId: String) {
+            linkPreloadPool.retry(bubbleId)
         }
 
         override fun onTogglePin(bubbleId: String, nextPolicy: PinPolicy) {
             engine.updatePinPolicy(bubbleId, nextPolicy, ActorKind.HUMAN)
+            WorkspaceRepository.schedulePersist(immediate = true)
         }
 
         override fun onCollapseToRail(bubbleId: String) {
@@ -279,6 +414,7 @@ class BubblesControlPlaneService : Service() {
                 recordUserVeto = true,
                 reason = "Dismissed link card",
             )
+            WorkspaceRepository.schedulePersist(immediate = true)
         }
 
         override fun onUndoAiStage(bubbleId: String) {
@@ -288,6 +424,7 @@ class BubblesControlPlaneService : Service() {
                 recordUserVeto = true,
                 reason = "Undid AI-staged link bubble",
             )
+            WorkspaceRepository.schedulePersist(immediate = true)
         }
 
         override fun onAttachWebView(bubbleId: String): WebView? {
@@ -309,12 +446,40 @@ class BubblesControlPlaneService : Service() {
         override fun onActionTriggered(bubbleId: String, actionId: String) {
             val current = engine.getBubble(bubbleId) ?: return
             when (actionId.lowercase()) {
-                "dismiss", "close" -> engine.dismissBubble(
-                    bubbleId = bubbleId,
-                    actor = ActorKind.HUMAN,
-                    recordUserVeto = true,
-                    reason = "Micro-tool action: $actionId",
-                )
+                "dismiss", "close" -> {
+                    engine.dismissBubble(
+                        bubbleId = bubbleId,
+                        actor = ActorKind.HUMAN,
+                        recordUserVeto = true,
+                        reason = "Micro-tool action: $actionId",
+                    )
+                    WorkspaceRepository.schedulePersist(immediate = true)
+                }
+                "save_note", "capture_save" -> {
+                    val savedText = WorkspaceRepository.getLocalNote(bubbleId)
+                        ?: current.microToolSpec?.body
+                        ?: ""
+                    WorkspaceRepository.saveLocalNote(bubbleId, savedText)
+                    engine.updateStatus(
+                        bubbleId = bubbleId,
+                        statusGlyph = StatusGlyph.DONE,
+                        shortCaption = if (WorkspaceRepository.strictPrivacy.value) null else "Saved locally",
+                        clearCaption = WorkspaceRepository.strictPrivacy.value,
+                        actor = ActorKind.HUMAN,
+                        reason = "Saved local note",
+                    )
+                }
+                "capture_clear" -> {
+                    WorkspaceRepository.clearLocalNote(bubbleId)
+                    engine.updateStatus(
+                        bubbleId = bubbleId,
+                        statusGlyph = StatusGlyph.IDLE,
+                        shortCaption = null,
+                        clearCaption = true,
+                        actor = ActorKind.HUMAN,
+                        reason = "Cleared local note",
+                    )
+                }
                 "approve", "done", "complete" -> engine.updateStatus(
                     bubbleId = bubbleId,
                     statusGlyph = StatusGlyph.DONE,
@@ -349,7 +514,31 @@ class BubblesControlPlaneService : Service() {
 
         override fun onTextUpdated(bubbleId: String, text: String) {
             val spec = engine.getBubble(bubbleId)?.microToolSpec ?: return
-            engine.updateMicroToolSpec(bubbleId, spec.copy(body = text))
+            // Always persist human Scratchpad / QuickCapture text in app-private local storage.
+            WorkspaceRepository.saveLocalNote(bubbleId, text)
+            val isPrivateNoteTool = spec.toolType == MicroToolType.SCRATCHPAD ||
+                spec.toolType == MicroToolType.QUICK_CAPTURE
+            if (!isPrivateNoteTool || !WorkspaceRepository.strictPrivacy.value) {
+                engine.updateMicroToolSpec(bubbleId, spec.copy(body = text))
+            }
+        }
+
+        override fun onSaveLocalNote(bubbleId: String, text: String): Boolean {
+            WorkspaceRepository.saveLocalNote(bubbleId, text)
+            return true
+        }
+
+        override fun onLoadLocalNote(bubbleId: String): String? =
+            WorkspaceRepository.getLocalNote(bubbleId)
+
+        override fun onClearLocalNote(bubbleId: String): Boolean {
+            WorkspaceRepository.clearLocalNote(bubbleId)
+            return true
+        }
+
+        override fun onStylusInkingChanged(bubbleId: String, inking: Boolean) {
+            engine.setStylusActive(inking)
+            railOverlay.setInkingActive(inking)
         }
 
         override fun onTogglePresentation(bubbleId: String, nextMode: PresentationMode) {
@@ -363,6 +552,7 @@ class BubblesControlPlaneService : Service() {
 
         override fun onTogglePin(bubbleId: String, nextPolicy: PinPolicy) {
             engine.updatePinPolicy(bubbleId, nextPolicy, ActorKind.HUMAN)
+            WorkspaceRepository.schedulePersist(immediate = true)
         }
 
         override fun onCollapseToRail(bubbleId: String) {
@@ -381,6 +571,7 @@ class BubblesControlPlaneService : Service() {
                 recordUserVeto = true,
                 reason = "Dismissed micro-tool card",
             )
+            WorkspaceRepository.schedulePersist(immediate = true)
         }
 
         override fun onUndoAiStage(bubbleId: String) {
@@ -390,6 +581,7 @@ class BubblesControlPlaneService : Service() {
                 recordUserVeto = true,
                 reason = "Undid AI-staged micro-tool",
             )
+            WorkspaceRepository.schedulePersist(immediate = true)
         }
     }
 
@@ -415,17 +607,20 @@ class BubblesControlPlaneService : Service() {
                 FocusMode.WRITING -> FocusMode.DND
                 FocusMode.DND -> FocusMode.OFF
             }
-            engine.setFocusMode(next)
+            engine.setFocusMode(next, actor = ActorKind.HUMAN, reason = "Cycled from Quick Settings")
+            WorkspaceRepository.schedulePersist(immediate = true)
         }
     }
 
     private val consoleHost = object : BubblesConsoleHost {
-        override val engine: BubbleStateEngine get() = BubblesRuntime.engine
-        override val isOverlayRunning: StateFlow<Boolean> get() = BubblesRuntime.isOverlayRunning
-        override val railAnchorEdge: StateFlow<AnchorEdge> get() = BubblesRuntime.railAnchorEdge
-        override val autoTuckEnabled: StateFlow<Boolean> get() = BubblesRuntime.autoTuckEnabled
-        override val defaultAutonomyTier: StateFlow<AutonomyTier> get() = BubblesRuntime.defaultAutonomyTier
-        override val privacyFilterEnabled: StateFlow<Boolean> get() = BubblesRuntime.privacyFilterEnabled
+        override val engine: BubbleStateEngine get() = WorkspaceRepository.engine
+        override val isOverlayRunning: StateFlow<Boolean> get() = WorkspaceRepository.isOverlayRunning
+        override val railAnchorEdge: StateFlow<AnchorEdge> get() = WorkspaceRepository.railAnchorEdge
+        override val autoTuckEnabled: StateFlow<Boolean> get() = WorkspaceRepository.autoTuckEnabled
+        override val defaultAutonomyTier: StateFlow<AutonomyTier> get() = WorkspaceRepository.defaultAutonomyTier
+        override val privacyFilterEnabled: StateFlow<Boolean> get() = WorkspaceRepository.strictPrivacy
+        override val highContrastEnabled: StateFlow<Boolean> get() = WorkspaceRepository.highContrast
+        override val railOccupiedWidthDp: StateFlow<Int> get() = _railOccupiedWidthDp.asStateFlow()
 
         override fun startOverlay() {
             startOverlayMode()
@@ -451,24 +646,48 @@ class BubblesControlPlaneService : Service() {
             BubblesRuntime.setPrivacyFilterEnabled(enabled)
         }
 
-        override fun onLinkBubbleStaged(bubbleId: String, url: String, readerMode: Boolean) {
-            val bubble = engine.getBubble(bubbleId)
-            val link = bubble?.target?.link ?: return
-            linkPreloadPool.enqueue(bubbleId, link.copy(readerMode = readerMode))
+        override fun setHighContrastEnabled(enabled: Boolean) {
+            BubblesRuntime.setHighContrast(enabled)
         }
 
-        override fun onAppBubbleExpandRequested(bubbleId: String) {
-            engine.setPresentation(
-                bubbleId = bubbleId,
-                presentation = PresentationMode.EXPANDED_FLOATING,
-                actor = ActorKind.HUMAN,
-                reason = "Expanded from Companion Console",
-            )
+        override fun onLinkBubbleStaged(bubbleId: String, url: String, readerMode: Boolean) {
+            // Single scheduler invariant: `onWorkspaceUpdated` handles idempotent LinkPreloadPool
+            // enqueueing; here we only sync readerMode preference if already tracked.
+            linkPreloadPool.syncReaderMode(bubbleId, readerMode)
+        }
+
+        override fun onOpenExternalBrowser(bubbleId: String, url: String): Boolean {
+            val opened = linkPreloadPool.openInExternalBrowser(url)
+            if (opened) {
+                engine.setPresentation(
+                    bubbleId = bubbleId,
+                    presentation = PresentationMode.COLLAPSED_DOCK,
+                    actor = ActorKind.HUMAN,
+                    reason = "Opened in external browser from Console",
+                )
+            }
+            return opened
+        }
+
+        override fun saveLocalScratchpadNote(bubbleId: String, text: String): Boolean {
+            WorkspaceRepository.saveLocalNote(bubbleId, text)
+            return true
+        }
+
+        override fun loadLocalScratchpadNote(bubbleId: String): String? =
+            WorkspaceRepository.getLocalNote(bubbleId)
+
+        override fun clearLocalScratchpadNote(bubbleId: String): Boolean {
+            WorkspaceRepository.clearLocalNote(bubbleId)
+            return true
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        // Rehydrate single authoritative WorkspaceRepository + bearer tokens BEFORE serving traffic!
+        WorkspaceRepository.initialize(applicationContext)
+
         ensureNotificationChannel()
         startForeground(NOTIFICATION_ID, buildCalmNotification())
 
@@ -487,25 +706,34 @@ class BubblesControlPlaneService : Service() {
             engine = engine,
             eventBus = eventBus,
             rpcExecutor = ::handleDispatchedRpc,
+            authManager = WorkspaceRepository.authManager,
         )
+
+        // Apply persisted High Contrast & Strict Privacy preferences system-wide immediately.
+        applyHighContrastToAllOverlays(WorkspaceRepository.highContrast.value)
+        applyStrictPrivacy(WorkspaceRepository.strictPrivacy.value)
+        railOverlay.setAutoTuckEnabled(WorkspaceRepository.autoTuckEnabled.value)
+        railOverlay.setAnchorEdge(WorkspaceRepository.railAnchorEdge.value)
+        linkPreloadPool.setPreloadingEnabled(BubblesRuntime.isOverlayRunning.value)
 
         // Bind global runtime, bridge callbacks, Quick Settings tile, and Settings Console host.
         BubblesRuntime.rpcExecutor = ::handleDispatchedRpc
         BubblesRuntime.onToggleRail = ::toggleRailVisibility
         BubblesRuntime.onStageLinkUrl = { url, title, reason -> stageLinkFromIntent(url, title, reason) }
-        BubblesRuntime.onBubbleExpandRequested = { id ->
-            engine.setPresentation(id, PresentationMode.EXPANDED_FLOATING, ActorKind.HUMAN)
-        }
-        BubblesRuntime.onBubbleHibernateRequested = { id -> hibernateBubbleResources(id) }
         BubblesRuntime.onRailAnchorEdgeChanged = { edge ->
             railOverlay.setAnchorEdge(edge)
             if (BubblesRuntime.isOverlayRunning.value && canDrawOverlays()) {
                 railOverlay.renderWorkspace(engine.snapshot(), edge)
             }
         }
-        BubblesRuntime.onAutoTuckChanged = { enabled -> railOverlay.setAutoTuckEnabled(enabled) }
-        BubblesRuntime.onPrivacyFilterChanged = { enabled ->
-            BubbleNotificationListenerService.allowMessageTextPreview.set(!enabled)
+        BubblesRuntime.onAutoTuckChanged = { enabled ->
+            railOverlay.setAutoTuckEnabled(enabled)
+        }
+        BubblesRuntime.onPrivacyFilterChanged = { strict ->
+            applyStrictPrivacy(strict)
+        }
+        BubblesRuntime.onHighContrastChanged = { enabled ->
+            applyHighContrastToAllOverlays(enabled)
         }
         BubblesRuntime.setServiceRunning(true)
 
@@ -523,16 +751,26 @@ class BubblesControlPlaneService : Service() {
             true
         }
 
-        // Seed initial display metrics into BubbleStateEngine.
+        // Seed initial display metrics atomically into BubbleStateEngine.
         val displayGeom = freeformLauncher.currentDisplayGeometry()
-        engine.updateEnvironment(
-            orientation = displayGeom.orientation,
-            viewport = displayGeom.toViewportMetrics(),
-            foregroundApp = WorkspaceAccessibilityService.foregroundApp.value,
-        )
+        engine.patchEnvironment {
+            copy(
+                orientation = displayGeom.orientation,
+                viewport = displayGeom.toViewportMetrics(),
+                foregroundApp = WorkspaceAccessibilityService.foregroundApp.value ?: foregroundApp,
+            )
+        }
 
         eventBus.start(applicationContext)
-        httpServer.start()
+        val httpBound = httpServer.start()
+        if (httpBound) {
+            Log.i(TAG, "BubblesControlPlaneService ready; authenticated HTTP on 127.0.0.1:${httpServer.boundPort()}")
+        } else {
+            Log.e(
+                TAG,
+                "BubblesControlPlaneService failed to bind loopback HTTP server: ${httpServer.lastStartError() ?: "unknown error"}",
+            )
+        }
 
         // Observe live workspace state transitions for UI rendering, task launching & hibernation.
         serviceScope.launch {
@@ -540,12 +778,23 @@ class BubblesControlPlaneService : Service() {
                 onWorkspaceUpdated(snapshot)
             }
         }
-
-        Log.i(TAG, "BubblesControlPlaneService ready; loopback HTTP on 127.0.0.1:${httpServer.boundPort()}")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        // Ensure durable rehydration on START_STICKY null-intent restart as well.
+        WorkspaceRepository.initialize(applicationContext)
+
+        if (intent == null) {
+            // Process was recreated by Android via START_STICKY: re-render restored persistent pins
+            // if overlay permission is granted and persistent bubbles exist.
+            val snap = engine.snapshot()
+            if (canDrawOverlays() && (snap.dockedBubbles.isNotEmpty() || snap.overflowBubbles.isNotEmpty())) {
+                startOverlayMode()
+            }
+            return START_STICKY
+        }
+
+        when (intent.action) {
             ACTION_START_OVERLAY -> startOverlayMode()
             ACTION_STOP_OVERLAY -> stopOverlayMode()
             ACTION_TOGGLE_RAIL -> toggleRailVisibility()
@@ -561,21 +810,16 @@ class BubblesControlPlaneService : Service() {
                     )
                 }
             }
-            AdbBroadcastReceiver.ACTION_RPC -> {
-                val payload = intent.getStringExtra(AdbBroadcastReceiver.EXTRA_PAYLOAD)
-                val reqId = intent.getStringExtra(AdbBroadcastReceiver.EXTRA_REQUEST_ID) ?: "adb"
-                if (!payload.isNullOrBlank()) {
-                    val responseJson = httpServer.handleRpc(payload)
-                    BubblesRuntime.lastRpcResponseJson = responseJson
-                    AdbBroadcastReceiver.persistAndLogResponse(applicationContext, reqId, responseJson)
-                }
-            }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        WorkspaceRepository.persistNow()
         stopOverlayMode()
+        bubbleTaskJobs.values.forEach { it.cancel() }
+        bubbleTaskJobs.clear()
+
         httpServer.stop()
         eventBus.stop()
         linkPreloadPool.removeListener(linkPreloadListener)
@@ -586,8 +830,11 @@ class BubblesControlPlaneService : Service() {
         WorkspaceAccessibilityService.removeObserverListener(workspaceObserver)
         WorkspaceAccessibilityService.removeShortcutListener(shortcutListener)
         BubblesQuickSettingsTileService.delegate = null
+
+        // Hand off UI registry to a standalone host backed by the SAME WorkspaceRepository.engine
+        // so BubblesSettingsActivity never splits workspaces when the service stops.
         if (BubblesUiRegistry.host === consoleHost) {
-            BubblesUiRegistry.host = null
+            BubblesUiRegistry.host = WorkspaceRepository.createStandaloneConsoleHost(applicationContext)
         }
 
         railOverlay.destroy()
@@ -598,11 +845,10 @@ class BubblesControlPlaneService : Service() {
         BubblesRuntime.rpcExecutor = null
         BubblesRuntime.onToggleRail = null
         BubblesRuntime.onStageLinkUrl = null
-        BubblesRuntime.onBubbleExpandRequested = null
-        BubblesRuntime.onBubbleHibernateRequested = null
         BubblesRuntime.onRailAnchorEdgeChanged = null
         BubblesRuntime.onAutoTuckChanged = null
         BubblesRuntime.onPrivacyFilterChanged = null
+        BubblesRuntime.onHighContrastChanged = null
         BubblesRuntime.setServiceRunning(false)
         serviceScope.cancel()
         super.onDestroy()
@@ -613,7 +859,22 @@ class BubblesControlPlaneService : Service() {
     fun events() = eventBus.events
 
     private fun handleDispatchedRpc(request: RpcRequest): RpcResponse {
-        return dispatcher.dispatch(request)
+        val response = dispatcher.dispatch(request)
+        if (response.ok) {
+            WorkspaceRepository.schedulePersist(immediate = false)
+        }
+        return response
+    }
+
+    private fun applyHighContrastToAllOverlays(enabled: Boolean) {
+        railOverlay.setHighContrast(enabled)
+        linkReaderOverlay.setHighContrast(enabled)
+        microToolOverlay.setHighContrast(enabled)
+    }
+
+    private fun applyStrictPrivacy(strict: Boolean) {
+        BubbleNotificationListenerService.setAllowMessageTextPreview(!strict)
+        microToolOverlay.setStrictPrivacy(strict)
     }
 
     private fun onWorkspaceUpdated(snapshot: WorkspaceSnapshot) {
@@ -622,11 +883,20 @@ class BubblesControlPlaneService : Service() {
         for (b in snapshot.activeBubbles) currentMap[b.id] = b
         for (b in snapshot.overflowBubbles) currentMap[b.id] = b
 
-        // 1. Evict dismissed link bubbles cleanly to free WebViews & RAM.
+        val overlayActive = BubblesRuntime.isOverlayRunning.value
+
+        // 1. Clean up removed / dismissed bubbles (Links, Apps, Conversations).
         for ((prevId, prevBubble) in previousBubbles) {
             if (!currentMap.containsKey(prevId)) {
-                if (prevBubble.kind == BubbleKind.LINK) {
-                    linkPreloadPool.evict(prevId)
+                bubbleTaskJobs.remove(prevId)?.cancel()
+                when (prevBubble.kind) {
+                    BubbleKind.LINK -> linkPreloadPool.evict(prevId)
+                    BubbleKind.APP, BubbleKind.CONVERSATION -> {
+                        if (prevBubble.taskId != null || isExpandedPresentation(prevBubble.presentation)) {
+                            cleanupDismissedExternalTask(prevBubble)
+                        }
+                    }
+                    BubbleKind.MICRO_TOOL -> Unit
                 }
             }
         }
@@ -634,13 +904,12 @@ class BubblesControlPlaneService : Service() {
         // 2. React to newly staged bubbles, expansions, and hibernation transitions.
         for ((id, bubble) in currentMap) {
             val prev = previousBubbles[id]
-            val wasExpanded = prev?.presentation == PresentationMode.EXPANDED_FLOATING ||
-                prev?.presentation == PresentationMode.EXPANDED_SIDE_SHEET
-            val isExpanded = bubble.presentation == PresentationMode.EXPANDED_FLOATING ||
-                bubble.presentation == PresentationMode.EXPANDED_SIDE_SHEET
+            val wasExpanded = prev != null && isExpandedPresentation(prev.presentation)
+            val isExpanded = isExpandedPresentation(bubble.presentation)
 
-            // Enqueue Flynx background WebView preload as soon as a Link Bubble appears.
-            if (bubble.kind == BubbleKind.LINK) {
+            // Single scheduler for Flynx Link Preload Pool (idempotent across QUEUED/LOADING/READY).
+            // Suspend background preloads cleanly whenever overlay rail is stopped!
+            if (bubble.kind == BubbleKind.LINK && overlayActive) {
                 val link = bubble.target.link
                 if (link != null && linkPreloadPool.getLinkState(id) == null) {
                     linkPreloadPool.enqueue(id, link)
@@ -654,8 +923,9 @@ class BubblesControlPlaneService : Service() {
                 hibernateBubbleResources(id, bubble)
             }
 
-            // Launch Freeform Activity / Conversation target when an APP or CONVERSATION expands.
-            if (isExpanded && (!wasExpanded || prev.presentation != bubble.presentation)) {
+            // Launch Freeform Activity / Conversation target when an APP or CONVERSATION expands
+            // (suspended when overlay rail is stopped to avoid unsolicited background launches).
+            if (overlayActive && isExpanded && (!wasExpanded || prev.presentation != bubble.presentation)) {
                 if (bubble.kind == BubbleKind.APP || bubble.kind == BubbleKind.CONVERSATION) {
                     launchExternalBubbleTask(bubble)
                 }
@@ -666,8 +936,8 @@ class BubblesControlPlaneService : Service() {
         previousBubbles.putAll(currentMap)
 
         // 3. Render overlays when permitted and overlay mode is active.
-        if (BubblesRuntime.isOverlayRunning.value && canDrawOverlays()) {
-            railOverlay.renderWorkspace(snapshot, BubblesRuntime.railAnchorEdge.value)
+        if (overlayActive && canDrawOverlays()) {
+            railOverlay.renderWorkspace(snapshot, WorkspaceRepository.railAnchorEdge.value)
             syncExpandedOverlayCards(snapshot)
         } else {
             linkReaderOverlay.hide()
@@ -675,7 +945,7 @@ class BubblesControlPlaneService : Service() {
         }
 
         // 4. Refresh Quick Settings tile when summary changes.
-        val tileSig = "${BubblesRuntime.isOverlayRunning.value}:${snapshot.railState}:${snapshot.focusMode}:${snapshot.dockedBubbles.size}:${snapshot.activeBubbles.size}"
+        val tileSig = "$overlayActive:${snapshot.railState}:${snapshot.focusMode}:${snapshot.dockedBubbles.size}:${snapshot.activeBubbles.size}"
         if (tileSig != lastTileSignature) {
             lastTileSignature = tileSig
             BubblesQuickSettingsTileService.requestTileRefresh(applicationContext)
@@ -683,8 +953,6 @@ class BubblesControlPlaneService : Service() {
     }
 
     private fun syncExpandedOverlayCards(snapshot: WorkspaceSnapshot) {
-        // Keep LinkReaderOverlay and MicroToolOverlay strictly mutually exclusive on 4:3 portrait
-        // so cards never overlap each other.
         val overlayCandidates = snapshot.activeBubbles.filter {
             it.kind == BubbleKind.LINK || it.kind == BubbleKind.MICRO_TOOL
         }
@@ -703,8 +971,6 @@ class BubblesControlPlaneService : Service() {
             }
         }
 
-        // Never place a full-screen dismiss scrim above the active card or Bubble Rail
-        // (cards provide explicit Collapse/Dismiss/<Esc> controls and 4:3 Side Sheet stays interactive).
         railOverlay.setExpandedCardScrimVisible(false)
 
         when (activeCard?.kind) {
@@ -725,38 +991,106 @@ class BubblesControlPlaneService : Service() {
     }
 
     private fun launchExternalBubbleTask(bubble: BubbleState) {
-        serviceScope.launch(Dispatchers.IO) {
+        val launchGen = bubble.generation
+        bubbleTaskJobs[bubble.id]?.cancel()
+        bubbleTaskJobs[bubble.id] = serviceScope.launch(Dispatchers.IO) {
             val display = freeformLauncher.currentDisplayGeometry()
             val bounds = freeformLauncher.computeBounds(bubble.presentation, bubble.geometry, display)
             when (bubble.kind) {
                 BubbleKind.APP -> {
                     val result = freeformLauncher.launch(bubble.target, bubble.presentation, bubble.geometry)
+                    // Correlate with (bubbleId, generation) so stale launches never mutate a collapsed/dismissed bubble.
+                    val latest = engine.getBubble(bubble.id) ?: return@launch
+                    if (latest.generation != launchGen || !isExpandedPresentation(latest.presentation)) {
+                        if (result.taskId != null) {
+                            freeformLauncher.collapseOrHibernateTask(
+                                taskId = result.taskId,
+                                previousPackageName = WorkspaceAccessibilityService.previousForegroundApp.value?.packageName,
+                            )
+                        }
+                        return@launch
+                    }
                     if (result.taskId != null) {
                         engine.setTaskId(bubble.id, result.taskId)
                     }
-                    if (result.status == LaunchStatus.NON_RESIZABLE_FALLBACK_FULLSCREEN) {
-                        engine.updateStatus(
-                            bubbleId = bubble.id,
-                            statusGlyph = StatusGlyph.IDLE,
-                            shortCaption = result.notice ?: "Opened full-screen (non-resizable app)",
-                            actor = ActorKind.SYSTEM,
-                        )
-                    } else if (result.status == LaunchStatus.FAILED) {
-                        engine.updateStatus(
-                            bubbleId = bubble.id,
-                            statusGlyph = StatusGlyph.ERROR,
-                            shortCaption = result.notice ?: "Unable to launch app",
-                            actor = ActorKind.SYSTEM,
-                        )
+                    when (result.status) {
+                        LaunchStatus.FREEFORM_CONFIRMED -> {
+                            engine.updateStatus(
+                                bubbleId = bubble.id,
+                                statusGlyph = StatusGlyph.IDLE,
+                                shortCaption = null,
+                                clearCaption = true,
+                                actor = ActorKind.SYSTEM,
+                            )
+                        }
+                        LaunchStatus.FREEFORM_REQUESTED_UNVERIFIED -> {
+                            engine.updateStatus(
+                                bubbleId = bubble.id,
+                                statusGlyph = StatusGlyph.IDLE,
+                                shortCaption = result.notice ?: "Launched (window mode unverified)",
+                                actor = ActorKind.SYSTEM,
+                            )
+                        }
+                        LaunchStatus.NON_RESIZABLE_FALLBACK_FULLSCREEN -> {
+                            engine.updateStatus(
+                                bubbleId = bubble.id,
+                                statusGlyph = StatusGlyph.IDLE,
+                                shortCaption = result.notice ?: "Opened full-screen (non-resizable app)",
+                                actor = ActorKind.SYSTEM,
+                            )
+                        }
+                        LaunchStatus.FULLSCREEN_LAUNCHED -> {
+                            engine.updateStatus(
+                                bubbleId = bubble.id,
+                                statusGlyph = StatusGlyph.IDLE,
+                                shortCaption = result.notice ?: "Opened full-screen",
+                                actor = ActorKind.SYSTEM,
+                            )
+                        }
+                        LaunchStatus.FAILED -> {
+                            engine.updateStatus(
+                                bubbleId = bubble.id,
+                                statusGlyph = StatusGlyph.ERROR,
+                                shortCaption = result.notice ?: "Unable to launch app",
+                                actor = ActorKind.SYSTEM,
+                            )
+                        }
                     }
                 }
                 BubbleKind.CONVERSATION -> {
-                    val result = targetResolver.launchConversation(bubble.target, bounds)
-                    if (!result.ok) {
+                    val result = targetResolver.launchConversation(
+                        target = bubble.target,
+                        boundsPx = bounds,
+                        contactName = bubble.label,
+                        notificationKey = bubble.target.conversationKey,
+                    )
+                    val latest = engine.getBubble(bubble.id) ?: return@launch
+                    if (latest.generation != launchGen || !isExpandedPresentation(latest.presentation)) {
+                        if (result.taskId != null) {
+                            freeformLauncher.collapseOrHibernateTask(
+                                taskId = result.taskId,
+                                previousPackageName = WorkspaceAccessibilityService.previousForegroundApp.value?.packageName,
+                            )
+                        }
+                        return@launch
+                    }
+                    if (result.taskId != null) {
+                        engine.setTaskId(bubble.id, result.taskId)
+                    }
+                    if (!result.ok || result.launchOutcome == ConversationLaunchOutcome.FAILED) {
                         engine.updateStatus(
                             bubbleId = bubble.id,
                             statusGlyph = StatusGlyph.ERROR,
                             shortCaption = result.message ?: "Conversation target unavailable",
+                            actor = ActorKind.SYSTEM,
+                        )
+                    } else if (result.launchOutcome == ConversationLaunchOutcome.FALLBACK_LAUNCHED &&
+                        !WorkspaceRepository.strictPrivacy.value
+                    ) {
+                        engine.updateStatus(
+                            bubbleId = bubble.id,
+                            statusGlyph = StatusGlyph.IDLE,
+                            shortCaption = result.message ?: "Opened messaging app",
                             actor = ActorKind.SYSTEM,
                         )
                     }
@@ -768,6 +1102,7 @@ class BubblesControlPlaneService : Service() {
 
     private fun hibernateBubbleResources(bubbleId: String, bubble: BubbleState? = engine.getBubble(bubbleId)) {
         val targetBubble = bubble ?: return
+        bubbleTaskJobs.remove(bubbleId)?.cancel()
         when (targetBubble.kind) {
             BubbleKind.LINK -> {
                 linkPreloadPool.detachWebView(bubbleId, hibernateAfterDetach = true)
@@ -783,9 +1118,20 @@ class BubblesControlPlaneService : Service() {
                 }
             }
             BubbleKind.MICRO_TOOL -> {
-                // Native Compose/View micro-tool card is detached immediately by syncExpandedOverlayCards().
                 microToolOverlay.hide()
             }
+        }
+    }
+
+    private fun cleanupDismissedExternalTask(prevBubble: BubbleState) {
+        serviceScope.launch(Dispatchers.IO) {
+            val prevPkg = WorkspaceAccessibilityService.previousForegroundApp.value?.packageName
+            freeformLauncher.cleanupDismissedTask(
+                taskId = prevBubble.taskId,
+                packageName = prevBubble.target.packageName,
+                previousPackageName = prevPkg,
+                forceStopIfSoleTask = false,
+            )
         }
     }
 
@@ -803,12 +1149,25 @@ class BubblesControlPlaneService : Service() {
                 article.textContent.split("\n\n").map { it.trim() }.filter { it.isNotEmpty() }
             else -> emptyList()
         }
+        val uiBlocks = article?.blocks?.map { block ->
+            val (type, level) = when (block.kind) {
+                ReaderBlockKind.HEADING -> ReaderBlockType.HEADING to 1
+                ReaderBlockKind.SUBHEADING -> ReaderBlockType.HEADING to 2
+                ReaderBlockKind.PARAGRAPH -> ReaderBlockType.PARAGRAPH to 0
+                ReaderBlockKind.BLOCKQUOTE -> ReaderBlockType.QUOTE to 0
+                ReaderBlockKind.CODE -> ReaderBlockType.CODE to 0
+                ReaderBlockKind.LIST_ITEM -> ReaderBlockType.LIST_ITEM to 0
+            }
+            UiReaderBlock(type = type, text = block.text, level = level)
+        } ?: emptyList()
+
         return LinkArticleContent(
             title = article?.title ?: link?.title ?: bubble.label,
             byline = article?.byline,
             domain = domain,
             finalUrl = finalUrl,
             paragraphs = paragraphs,
+            blocks = uiBlocks,
             readingTimeMin = article?.readingTimeMin ?: link?.readingTimeMin,
             loadState = link?.loadState ?: LinkLoadState.QUEUED,
             loadProgress = link?.loadProgress,
@@ -818,6 +1177,7 @@ class BubblesControlPlaneService : Service() {
 
     private fun startOverlayMode() {
         BubblesRuntime.setOverlayRunning(true)
+        linkPreloadPool.setPreloadingEnabled(true)
         if (engine.snapshot().focusMode == FocusMode.OFF) {
             engine.setRailState(RailState.EXPANDED_PILL)
         } else if (engine.snapshot().railState == RailState.HIDDEN) {
@@ -825,14 +1185,17 @@ class BubblesControlPlaneService : Service() {
         }
         if (canDrawOverlays()) {
             val snap = engine.snapshot()
-            railOverlay.setAutoTuckEnabled(BubblesRuntime.autoTuckEnabled.value)
-            railOverlay.renderWorkspace(snap, BubblesRuntime.railAnchorEdge.value)
+            applyHighContrastToAllOverlays(WorkspaceRepository.highContrast.value)
+            railOverlay.setAutoTuckEnabled(WorkspaceRepository.autoTuckEnabled.value)
+            railOverlay.renderWorkspace(snap, WorkspaceRepository.railAnchorEdge.value)
             syncExpandedOverlayCards(snap)
         }
     }
 
     private fun stopOverlayMode() {
         BubblesRuntime.setOverlayRunning(false)
+        _railOccupiedWidthDp.value = 0
+        linkPreloadPool.setPreloadingEnabled(false)
         engine.setRailState(RailState.HIDDEN)
         linkReaderOverlay.hide()
         microToolOverlay.hide()
@@ -854,8 +1217,8 @@ class BubblesControlPlaneService : Service() {
     }
 
     private fun summonDockedSlot(slotIndex: Int): Boolean {
-        val docked = engine.snapshot().dockedBubbles
-        val bubble = docked.getOrNull(slotIndex - 1) ?: return false
+        // Consume unified RailLayout so Meta+1..5 always matches the exact visible rail slots!
+        val bubble = engine.railLayout().visible.getOrNull(slotIndex - 1) ?: return false
         engine.setPresentation(
             bubbleId = bubble.id,
             presentation = PresentationMode.EXPANDED_FLOATING,
@@ -880,7 +1243,8 @@ class BubblesControlPlaneService : Service() {
     }
 
     private fun stageLinkFromIntent(url: String, title: String?, reason: String?) {
-        val res = engine.openLink(
+        // Single scheduler invariant: engine.openLink triggers onWorkspaceUpdated -> linkPreloadPool.enqueue.
+        engine.openLink(
             url = url,
             readerMode = true,
             title = title,
@@ -889,15 +1253,13 @@ class BubblesControlPlaneService : Service() {
             requestedPresentation = PresentationMode.COLLAPSED_DOCK,
             requestedAutonomyTier = AutonomyTier.SILENT_STAGE,
         )
-        val staged = res.value
-        val link = staged?.target?.link
-        if (staged != null && link != null) {
-            linkPreloadPool.enqueue(staged.id, link)
-        }
         if (canDrawOverlays() && !BubblesRuntime.isOverlayRunning.value) {
             startOverlayMode()
         }
     }
+
+    private fun isExpandedPresentation(mode: PresentationMode): Boolean =
+        mode == PresentationMode.EXPANDED_FLOATING || mode == PresentationMode.EXPANDED_SIDE_SHEET
 
     private fun canDrawOverlays(): Boolean = runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)
 
@@ -908,7 +1270,7 @@ class BubblesControlPlaneService : Service() {
             "Sol:OS Bubbles Control Plane",
             NotificationManager.IMPORTANCE_MIN,
         ).apply {
-            description = "Calm monochrome Bubble Rail & local AI control plane (127.0.0.1:8765)."
+            description = "Calm monochrome Bubble Rail & authenticated local control plane (127.0.0.1:8765)."
             setShowBadge(false)
             enableLights(false)
             enableVibration(false)
@@ -927,9 +1289,10 @@ class BubblesControlPlaneService : Service() {
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val activePort = if (::httpServer.isInitialized) httpServer.boundPort() else LocalHttpControlServer.DEFAULT_PORT
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("Sol:OS Bubbles")
-            .setContentText("Calm rail & local control plane active (127.0.0.1:8765)")
+            .setContentText("Calm rail & authenticated control plane (127.0.0.1:$activePort)")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

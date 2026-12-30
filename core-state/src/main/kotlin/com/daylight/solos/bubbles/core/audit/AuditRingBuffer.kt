@@ -34,7 +34,20 @@ data class AuditLogEntry(
 )
 
 /**
+ * Forward-paginated cursor result from [AuditRingBuffer.list].
+ */
+@Serializable
+data class AuditPage(
+    val entries: List<AuditLogEntry> = emptyList(),
+    val oldestAvailableSeq: Long? = null,
+    val nextCursor: Long = 0L,
+    val hasMore: Boolean = false,
+    val totalRetained: Int = 0,
+)
+
+/**
  * Thread-safe bounded ring buffer for human-inspectable AI/human bubble actions.
+ * Supports gap-free forward cursor pagination via [list] and newest-first UI inspection via [latest].
  */
 class AuditRingBuffer(
     private val capacity: Int = DEFAULT_CAPACITY,
@@ -85,10 +98,55 @@ class AuditRingBuffer(
         return entry
     }
 
+    /**
+     * Forward cursor pagination: returns up to [limit] oldest entries with `seq > afterSeq`
+     * in ascending sequence order, along with [AuditPage.nextCursor] and [AuditPage.hasMore]
+     * so callers can page forward without ever skipping retained entries.
+     */
     @Synchronized
-    fun query(sinceSeq: Long = 0L, limit: Int = 50): List<AuditLogEntry> {
+    fun list(afterSeq: Long = 0L, limit: Int = 50): AuditPage {
         val clamped = limit.coerceIn(1, capacity)
-        return entries.filter { it.seq > sinceSeq }.takeLast(clamped)
+        val matching = entries.filter { it.seq > afterSeq }
+        val page = matching.take(clamped)
+        val hasMore = matching.size > page.size
+        val cursor = page.lastOrNull()?.seq ?: afterSeq
+        return AuditPage(
+            entries = page,
+            oldestAvailableSeq = entries.firstOrNull()?.seq,
+            nextCursor = cursor,
+            hasMore = hasMore,
+            totalRetained = entries.size,
+        )
+    }
+
+    /**
+     * Forward cursor query returning entries with `seq > sinceSeq` in ascending order (`take(limit)`).
+     */
+    @Synchronized
+    fun query(sinceSeq: Long = 0L, limit: Int = 50): List<AuditLogEntry> =
+        list(afterSeq = sinceSeq, limit = limit).entries
+
+    /**
+     * Returns the newest [limit] retained entries (ascending order; reverse in UI for newest-first display).
+     */
+    @Synchronized
+    fun latest(limit: Int = 50): List<AuditLogEntry> {
+        val clamped = limit.coerceIn(1, capacity)
+        return entries.takeLast(clamped)
+    }
+
+    @Synchronized
+    fun exportEntries(): List<AuditLogEntry> = entries.toList()
+
+    @Synchronized
+    fun restoreEntries(restored: List<AuditLogEntry>) {
+        entries.clear()
+        val trimmed = restored.sortedBy { it.seq }.takeLast(capacity)
+        entries.addAll(trimmed)
+        val maxSeq = trimmed.maxOfOrNull { it.seq } ?: 0L
+        if (nextSeq <= maxSeq) {
+            nextSeq = maxSeq + 1L
+        }
     }
 
     @Synchronized

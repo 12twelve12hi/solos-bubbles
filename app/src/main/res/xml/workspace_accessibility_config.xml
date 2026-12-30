@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    DC-1 Sub-16ms Keyboard Latency Invariant:
-    Explicitly omit flagRequestTouchExplorationMode and flagRequestFilterKeyEvents.
-    Observe only window state changes for privacy-filtered foreground package tracking.
+    DC-1 LivePaper 60-120Hz Zero-Key-Latency Invariant:
+    Explicitly omit flagRequestTouchExplorationMode, canRequestFilterKeyEvents, and
+    flagRequestFilterKeyEvents so physical keyboard events pass directly to foreground apps
+    with zero accessibility interception overhead. Observe ONLY TYPE_WINDOW_STATE_CHANGED
+    for privacy-filtered foreground package tracking.
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowStateChanged"

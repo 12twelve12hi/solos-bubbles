@@ -91,15 +91,17 @@
             </intent-filter>
             <meta-data
                 android:name="android.service.quicksettings.ACTIVE_TILE"
-                android:value="false" />
+                android:value="true" />
             <meta-data
                 android:name="android.service.quicksettings.TOGGLEABLE_TILE"
                 android:value="true" />
         </service>
 
+        <!-- Protected by android.permission.DUMP so only adb shell (UID 2000), su 0, or system can send ACTION_RPC. -->
         <receiver
             android:name=".controlplane.AdbBroadcastReceiver"
-            android:exported="true">
+            android:exported="true"
+            android:permission="android.permission.DUMP">
             <intent-filter>
                 <action android:name="com.daylight.solos.bubbles.ACTION_RPC" />
             </intent-filter>

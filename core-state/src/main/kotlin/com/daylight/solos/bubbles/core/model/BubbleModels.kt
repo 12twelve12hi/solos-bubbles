@@ -2,6 +2,7 @@ package com.daylight.solos.bubbles.core.model
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import java.net.URI
 
 @Serializable
 enum class BubbleKind {
@@ -96,6 +97,12 @@ enum class AgentPermissionLevel {
 }
 
 @Serializable
+enum class PresetApplyMode {
+    @SerialName("atomic") ATOMIC,
+    @SerialName("best_effort") BEST_EFFORT,
+}
+
+@Serializable
 enum class ErrorCode {
     @SerialName("DISMISSED_BY_USER") DISMISSED_BY_USER,
     @SerialName("PERMISSION_DENIED") PERMISSION_DENIED,
@@ -111,6 +118,21 @@ enum class ErrorCode {
     @SerialName("INTERNAL_ERROR") INTERNAL_ERROR,
 }
 
+/**
+ * Immutable snapshot of hardware & human-activity environment state.
+ * Mutated atomically inside `BubbleStateEngine` synchronization boundaries.
+ */
+@Serializable
+data class EnvironmentState(
+    val foregroundApp: ForegroundAppMetadata? = null,
+    val focusMode: FocusMode = FocusMode.OFF,
+    val stylusActive: Boolean = false,
+    val typingActive: Boolean = false,
+    val orientation: Orientation = Orientation.PORTRAIT,
+    val railState: RailState = RailState.AUTO_TUCKED_TAB,
+    val viewport: ViewportMetrics? = null,
+)
+
 @Serializable
 data class LinkTarget(
     val url: String,
@@ -121,9 +143,22 @@ data class LinkTarget(
     val loadState: LinkLoadState = LinkLoadState.QUEUED,
     val loadProgress: Int? = null,
     val readingTimeMin: Int? = null,
+    val redirectAliasKeys: List<String> = emptyList(),
 ) {
-    /** Canonical URL key (strips fragment and common tracking parameters) for dedupe & veto memory. */
-    fun canonicalUrlKey(): String = canonicalizeUrl(finalUrl ?: url)
+    /**
+     * Primary stable canonical URL key (based on the original URL so redirects do not change identity).
+     * Use [allCanonicalUrlKeys] to match both original and post-redirect URLs during dedupe & veto checks.
+     */
+    fun canonicalUrlKey(): String = canonicalizeUrl(url)
+
+    /** All canonical URL keys associated with this link (original URL, finalUrl, and any recorded redirect aliases). */
+    fun allCanonicalUrlKeys(): Set<String> = buildSet {
+        add(canonicalizeUrl(url))
+        finalUrl?.takeIf { it.isNotBlank() }?.let { add(canonicalizeUrl(it)) }
+        redirectAliasKeys.forEach { key ->
+            if (key.isNotBlank()) add(key)
+        }
+    }
 
     companion object {
         private val TRACKING_KEYS = setOf(
@@ -139,26 +174,80 @@ data class LinkTarget(
             "si",
         )
 
+        /**
+         * Canonicalizes a URL for deduplication & veto matching:
+         * - Lowercases ONLY scheme and host (preserving case-sensitive path & query values).
+         * - Strips default HTTP (:80) and HTTPS (:443) ports.
+         * - Strips `#fragment` and trailing slash from the path.
+         * - Strips common tracking query params (`utm_*`, `fbclid`, `gclid`, `ref`, etc.) and sorts remaining params.
+         */
         fun canonicalizeUrl(rawUrl: String): String {
             val raw = rawUrl.trim()
             val noFragment = raw.substringBefore('#')
-            val base = noFragment.substringBefore('?')
-            val query = noFragment.substringAfter('?', missingDelimiterValue = "")
-            val normalizedBase = base.trimEnd('/').lowercase()
-            if (query.isEmpty()) return normalizedBase
-            val keptParams = query.split('&')
+            val basePart = noFragment.substringBefore('?')
+            val rawQuery = noFragment.substringAfter('?', missingDelimiterValue = "")
+
+            val normalizedBase = normalizeSchemeHostAndPath(basePart)
+            if (rawQuery.isEmpty()) return normalizedBase
+
+            val keptParams = rawQuery.split('&')
                 .filter { param ->
-                    val k = param.substringBefore('=').lowercase()
-                    k.isNotEmpty() && !k.startsWith("utm_") && k !in TRACKING_KEYS
+                    if (param.isEmpty()) return@filter false
+                    val keyLower = param.substringBefore('=').lowercase()
+                    keyLower.isNotEmpty() && !keyLower.startsWith("utm_") && keyLower !in TRACKING_KEYS
                 }
                 .sorted()
                 .joinToString("&")
             return if (keptParams.isEmpty()) normalizedBase else "$normalizedBase?$keptParams"
         }
 
+        private fun normalizeSchemeHostAndPath(basePart: String): String {
+            val parsed = runCatching { URI(basePart) }.getOrNull()
+            if (parsed != null && !parsed.scheme.isNullOrBlank() && !parsed.rawAuthority.isNullOrBlank()) {
+                val scheme = parsed.scheme.lowercase()
+                val host = parsed.host?.lowercase()
+                val port = parsed.port
+                val userInfo = parsed.rawUserInfo
+                val normalizedAuthority = if (host != null) {
+                    val userPrefix = if (!userInfo.isNullOrEmpty()) "$userInfo@" else ""
+                    val includePort = port != -1 &&
+                        !((scheme == "http" && port == 80) || (scheme == "https" && port == 443))
+                    val portSuffix = if (includePort) ":$port" else ""
+                    "$userPrefix$host$portSuffix"
+                } else {
+                    parsed.rawAuthority.lowercase()
+                }
+                val rawPath = (parsed.rawPath ?: "").trimEnd('/')
+                return "$scheme://$normalizedAuthority$rawPath"
+            }
+
+            val schemeIdx = basePart.indexOf("://")
+            if (schemeIdx > 0) {
+                val scheme = basePart.substring(0, schemeIdx).lowercase()
+                val rest = basePart.substring(schemeIdx + 3)
+                val slashIdx = rest.indexOf('/')
+                val rawAuthority = if (slashIdx >= 0) rest.substring(0, slashIdx) else rest
+                val rawPath = if (slashIdx >= 0) rest.substring(slashIdx).trimEnd('/') else ""
+                val authorityLower = rawAuthority.lowercase()
+                    .let { auth ->
+                        when {
+                            scheme == "http" && auth.endsWith(":80") -> auth.removeSuffix(":80")
+                            scheme == "https" && auth.endsWith(":443") -> auth.removeSuffix(":443")
+                            else -> auth
+                        }
+                    }
+                return "$scheme://$authorityLower$rawPath"
+            }
+            return basePart.trimEnd('/')
+        }
+
         fun extractDomain(rawUrl: String): String {
-            val withoutScheme = rawUrl.trim()
-                .substringAfter("://", missingDelimiterValue = rawUrl.trim())
+            val trimmed = rawUrl.trim()
+            val parsedHost = runCatching { URI(trimmed).host }.getOrNull()
+            if (!parsedHost.isNullOrBlank()) {
+                return parsedHost.removePrefix("www.").lowercase()
+            }
+            val withoutScheme = trimmed.substringAfter("://", missingDelimiterValue = trimmed)
             val hostPort = withoutScheme.substringBefore('/').substringBefore('?').substringBefore('#')
             return hostPort.substringBefore(':').removePrefix("www.").lowercase()
         }
@@ -188,9 +277,18 @@ data class BubbleTarget(
             append(":sc:").append(shortcutId)
         } else if (!locusId.isNullOrBlank()) {
             append(":locus:").append(locusId)
-        } else if (!component.isNullOrBlank()) {
+        }
+        if (!component.isNullOrBlank()) {
             append(":cmp:").append(component)
         }
+    }
+
+    /** All canonical keys matching this target (includes redirect aliases for link targets). */
+    fun allCanonicalKeys(): Set<String> {
+        if (link != null) {
+            return link.allCanonicalUrlKeys().mapTo(LinkedHashSet()) { "link:$it" }
+        }
+        return setOf(canonicalKey())
     }
 }
 
@@ -302,26 +400,67 @@ data class BubbleState(
     val microToolSpec: MicroToolSpec? = null,
     val taskId: Int? = null,
     val isHibernated: Boolean = true,
+    val generation: Long = 1L,
     val createdAtEpochMs: Long = 0L,
     val updatedAtEpochMs: Long = 0L,
 )
 
+/**
+ * Schema-aligned wire model for `AvailableTarget` in `schema/bubbles-api.json`.
+ * Uses nested `target: BubbleTarget` and `resizeable: Boolean`.
+ */
 @Serializable
 data class AvailableTarget(
     val kind: BubbleKind,
-    val packageName: String,
+    val target: BubbleTarget,
     val label: String,
-    val component: String? = null,
-    val intentUri: String? = null,
-    val shortcutId: String? = null,
-    val locusId: String? = null,
-    val conversationKey: String? = null,
-    val url: String? = null,
-    val isResizable: Boolean = true,
-    val source: String = "installed_app",
     val subtitle: String? = null,
+    val resizeable: Boolean = true,
+    val source: String = "installed_app",
     val unreadCount: Int = 0,
-)
+) {
+    val packageName: String get() = target.packageName
+    val component: String? get() = target.component
+    val intentUri: String? get() = target.intentUri
+    val shortcutId: String? get() = target.shortcutId
+    val locusId: String? get() = target.locusId
+    val conversationKey: String? get() = target.conversationKey
+    val url: String? get() = target.link?.url
+    val isResizable: Boolean get() = resizeable
+
+    /** Backwards-compatible secondary constructor matching legacy flattened fields. */
+    constructor(
+        kind: BubbleKind,
+        packageName: String,
+        label: String,
+        component: String? = null,
+        intentUri: String? = null,
+        shortcutId: String? = null,
+        locusId: String? = null,
+        conversationKey: String? = null,
+        url: String? = null,
+        isResizable: Boolean = true,
+        source: String = "installed_app",
+        subtitle: String? = null,
+        unreadCount: Int = 0,
+    ) : this(
+        kind = kind,
+        target = BubbleTarget(
+            packageName = packageName,
+            component = component,
+            intentUri = intentUri,
+            shortcutId = shortcutId,
+            locusId = locusId,
+            conversationKey = conversationKey,
+            link = url?.let { LinkTarget(url = it) },
+        ),
+        label = label,
+        subtitle = subtitle,
+        resizeable = isResizable,
+        source = source,
+        unreadCount = unreadCount,
+    )
+}
 
 @Serializable
 data class PresetBubbleSpec(
@@ -337,9 +476,14 @@ data class PresetBubbleSpec(
     val label: String? = null,
     val presentation: PresentationMode = PresentationMode.COLLAPSED_DOCK,
     val anchorEdge: AnchorEdge? = null,
+    val geometry: BubbleGeometry? = null,
     val pinPolicy: PinPolicy = PinPolicy.SESSION_PINNED,
     val microToolSpec: MicroToolSpec? = null,
-)
+    val stableKey: String? = null,
+) {
+    fun effectiveGeometry(defaultEdge: AnchorEdge = AnchorEdge.RIGHT): BubbleGeometry =
+        geometry ?: BubbleGeometry(anchorEdge = anchorEdge ?: defaultEdge)
+}
 
 @Serializable
 data class PresetBlockedEntry(
@@ -356,6 +500,7 @@ data class PresetApplyResult(
     val downgraded: List<BubbleState> = emptyList(),
     val blocked: List<PresetBlockedEntry> = emptyList(),
     val clearedCount: Int = 0,
+    val partial: Boolean = false,
 )
 
 @Serializable
@@ -389,6 +534,16 @@ data class WorkspaceSnapshot(
     val railState: RailState = RailState.AUTO_TUCKED_TAB,
     val viewport: ViewportMetrics? = null,
     val timestampEpochMs: Long = 0L,
+)
+
+/**
+ * Privacy-projected, allowlisted workspace view returned to AI agents.
+ */
+@Serializable
+data class AgentWorkspaceView(
+    val snapshot: WorkspaceSnapshot,
+    val strictPrivacyApplied: Boolean = true,
+    val railLayout: RailLayout = computeRailLayout(snapshot),
 )
 
 @Serializable

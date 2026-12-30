@@ -1,6 +1,7 @@
 package com.daylight.solos.bubbles.bridge
 
 import android.app.ActivityOptions
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.LauncherApps
@@ -38,17 +39,15 @@ data class AvailableTargetInfo(
     val source: TargetSource,
     val unreadCount: Int = 0,
 ) {
+    /**
+     * Converts directly to `:core-state`'s schema-aligned nested [AvailableTarget].
+     */
     fun toCoreAvailableTarget(): AvailableTarget = AvailableTarget(
         kind = kind,
-        packageName = target.packageName,
+        target = target,
         label = label,
-        component = target.component,
-        intentUri = target.intentUri,
-        shortcutId = target.shortcutId,
-        locusId = target.locusId,
-        conversationKey = target.conversationKey,
-        url = target.link?.url,
-        isResizable = resizeable,
+        subtitle = subtitle,
+        resizeable = resizeable,
         source = when (source) {
             TargetSource.INSTALLED_APP -> "installed_app"
             TargetSource.ACTIVE_NOTIFICATION -> "active_notification"
@@ -56,13 +55,15 @@ data class AvailableTargetInfo(
             TargetSource.LOCUS_HISTORY -> "locus_history"
             TargetSource.MICRO_TOOL_BUILTIN -> "micro_tool_builtin"
         },
-        subtitle = subtitle,
         unreadCount = unreadCount,
     )
 }
 
 /**
  * Dynamic or cached Android ShortcutInfo discovered via [LauncherApps] or `su 0 dumpsys shortcut`.
+ *
+ * [launchabilityVerified] is `true` for shortcuts returned by [LauncherApps] (with shortcut host
+ * permission) and `false` for raw `dumpsys shortcut` entries until verified or backed by a valid URI.
  */
 data class DiscoveredShortcut(
     val packageName: String,
@@ -71,6 +72,21 @@ data class DiscoveredShortcut(
     val locusId: String? = null,
     val intentUri: String? = null,
     val isDynamic: Boolean = true,
+    val launchabilityVerified: Boolean = false,
+    val source: String = "dumpsys_unverified",
+)
+
+/**
+ * Full typed conversation selector preserved across staging, resolution, and expansion.
+ */
+data class ConversationSelector(
+    val packageName: String,
+    val shortcutId: String? = null,
+    val locusId: String? = null,
+    val notificationKey: String? = null,
+    val conversationKey: String? = null,
+    val intentUri: String? = null,
+    val contactName: String? = null,
 )
 
 enum class ConversationResolutionTier {
@@ -81,6 +97,13 @@ enum class ConversationResolutionTier {
     RECENT_NOTIFICATION_METADATA,
     APP_FALLBACK,
     NOT_FOUND,
+}
+
+enum class ConversationLaunchOutcome {
+    RESOLVED_ONLY,
+    LAUNCH_CONFIRMED,
+    FALLBACK_LAUNCHED,
+    FAILED,
 }
 
 /**
@@ -94,6 +117,13 @@ data class ConversationPinResult(
     val launched: Boolean = false,
     val notificationKey: String? = null,
     val message: String? = null,
+    val launchOutcome: ConversationLaunchOutcome = when {
+        !ok -> ConversationLaunchOutcome.FAILED
+        launched && tier == ConversationResolutionTier.APP_FALLBACK -> ConversationLaunchOutcome.FALLBACK_LAUNCHED
+        launched -> ConversationLaunchOutcome.LAUNCH_CONFIRMED
+        else -> ConversationLaunchOutcome.RESOLVED_ONLY
+    },
+    val taskId: Int? = null,
 )
 
 /**
@@ -101,11 +131,11 @@ data class ConversationPinResult(
  * enumerates available targets (installed launchable apps with resizability, active conversation
  * notifications, discovered dynamic shortcuts, and built-in micro-tools).
  *
- * Resolution tiers for [pinConversationOnDemand]:
- *  1. Live notification [android.app.PendingIntent] via [BubbleNotificationListenerService]
- *  2. Android 13 [LauncherApps] shortcut query/launch (when permitted)
- *  3. Known deep-link URI templates (`tg://`, `mailto:`, `https://`, `sms:`, custom `intentUri`)
- *  4. Optional rooted `su 0 dumpsys shortcut` parser discovering dynamic/cached [ShortcutInfo]
+ * Tier Fallthrough Guarantee:
+ * When `launchImmediately = true`, if a resolved tier fails to launch (e.g. cancelled
+ * `PendingIntent`, missing `LauncherApps` host permission, unresolved deep link), resolution
+ * ALWAYS advances to the next valid tier and returns `ok = false, launched = false` if all
+ * tiers fail — never returning `ok = true, launched = false`.
  */
 class ConversationTargetResolver(
     private val context: Context,
@@ -113,10 +143,6 @@ class ConversationTargetResolver(
     private val shell: ShellCommandExecutor = AndroidSuShellExecutor(),
 ) : AvailableTargetProvider {
 
-    /**
-     * Direct implementation of [AvailableTargetProvider] so `RpcDispatcher(engine, targetResolver)`
-     * can be wired with zero glue code.
-     */
     override fun listTargets(
         kinds: Set<BubbleKind>?,
         packageFilter: String?,
@@ -128,6 +154,7 @@ class ConversationTargetResolver(
         packageFilter = packageFilter,
         limit = limit,
     ).map { it.toCoreAvailableTarget() }
+
     @Volatile
     private var cachedDumpsysShortcuts: List<DiscoveredShortcut> = emptyList()
 
@@ -135,7 +162,9 @@ class ConversationTargetResolver(
     private var dumpsysShortcutsFetchedAtMs: Long = 0L
 
     /**
-     * Looks up a matching active conversation notification strictly from privacy-filtered metadata.
+     * Deterministically looks up the highest-priority matching active conversation notification
+     * strictly from privacy-filtered metadata (exact notificationKey -> exact shortcutId ->
+     * exact locusId -> exact title -> newest substring title match).
      */
     fun resolveFromActiveNotifications(
         packageName: String,
@@ -143,11 +172,39 @@ class ConversationTargetResolver(
         locusId: String? = null,
         conversationKey: String? = null,
         contactName: String? = null,
+        notificationKey: String? = null,
     ): ActiveConversationNotification? {
-        return BubbleNotificationListenerService.activeConversations.values.firstOrNull { conv ->
-            matchesConversation(conv, packageName, shortcutId, locusId, conversationKey, contactName)
-        }
+        val candidates = BubbleNotificationListenerService.activeConversations.values
+            .filter { it.packageName == packageName }
+            .sortedByDescending { it.timestampEpochMs }
+        return selectBestConversationMatch(
+            candidates = candidates,
+            notificationKey = notificationKey,
+            conversationKey = conversationKey,
+            shortcutId = shortcutId,
+            locusId = locusId,
+            contactName = contactName,
+        )
     }
+
+    /**
+     * Resolves (and optionally launches) a conversation using a full typed [ConversationSelector].
+     */
+    fun pinConversationOnDemand(
+        selector: ConversationSelector,
+        launchImmediately: Boolean = false,
+        boundsPx: Rect? = null,
+    ): ConversationPinResult = pinConversationOnDemand(
+        packageName = selector.packageName,
+        shortcutId = selector.shortcutId,
+        locusId = selector.locusId,
+        conversationKey = selector.conversationKey,
+        intentUri = selector.intentUri,
+        contactName = selector.contactName,
+        launchImmediately = launchImmediately,
+        boundsPx = boundsPx,
+        notificationKey = selector.notificationKey,
+    )
 
     /**
      * Resolves (and optionally launches) a specific conversation on-demand without requiring an
@@ -162,205 +219,333 @@ class ConversationTargetResolver(
         contactName: String? = null,
         launchImmediately: Boolean = false,
         boundsPx: Rect? = null,
+        notificationKey: String? = null,
     ): ConversationPinResult {
-        // Tier A: Active notification (with live PendingIntent if present).
+        val failureReasons = mutableListOf<String>()
+        var effectiveShortcutId = shortcutId?.takeIf { it.isNotBlank() }
+        var effectiveLocusId = locusId?.takeIf { it.isNotBlank() }
+        var effectiveContactName = contactName?.takeIf { it.isNotBlank() }
+        var effectiveIntentUri = intentUri?.takeIf { it.isNotBlank() }
+
+        // Tier A: Active notification (with live bubble/content PendingIntent or bubbleShortcutId).
         val activeNotif = resolveFromActiveNotifications(
             packageName = packageName,
-            shortcutId = shortcutId,
-            locusId = locusId,
+            shortcutId = effectiveShortcutId,
+            locusId = effectiveLocusId,
             conversationKey = conversationKey,
-            contactName = contactName,
+            contactName = effectiveContactName,
+            notificationKey = notificationKey,
         )
         if (activeNotif != null) {
+            // Enrich selectors for downstream tiers in case the live PendingIntent is cancelled.
+            if (effectiveShortcutId == null) effectiveShortcutId = activeNotif.shortcutId
+            if (effectiveLocusId == null) effectiveLocusId = activeNotif.locusId
+            if (effectiveContactName == null) effectiveContactName = activeNotif.conversationTitle
+
             val target = BubbleTarget(
                 packageName = activeNotif.packageName,
-                shortcutId = activeNotif.shortcutId ?: shortcutId,
-                locusId = activeNotif.locusId ?: locusId,
+                shortcutId = effectiveShortcutId,
+                locusId = effectiveLocusId,
                 conversationKey = activeNotif.notificationKey,
-                intentUri = intentUri,
+                intentUri = effectiveIntentUri,
             )
-            val launched = if (launchImmediately && activeNotif.hasContentIntent) {
+            if (!launchImmediately) {
+                return ConversationPinResult(
+                    ok = true,
+                    target = target,
+                    label = activeNotif.conversationTitle,
+                    tier = ConversationResolutionTier.ACTIVE_NOTIFICATION_PENDING_INTENT,
+                    launched = false,
+                    notificationKey = activeNotif.notificationKey,
+                    message = "Resolved via active MessagingStyle notification.",
+                    launchOutcome = ConversationLaunchOutcome.RESOLVED_ONLY,
+                )
+            }
+
+            val launched = if (activeNotif.hasLaunchableIntent &&
+                BubbleNotificationListenerService.hasLiveLaunchIntent(activeNotif.notificationKey)
+            ) {
                 BubbleNotificationListenerService.launchContentIntent(activeNotif.notificationKey, boundsPx)
             } else {
                 false
             }
-            return ConversationPinResult(
-                ok = true,
-                target = target,
-                label = activeNotif.conversationTitle,
-                tier = ConversationResolutionTier.ACTIVE_NOTIFICATION_PENDING_INTENT,
-                launched = launched,
-                notificationKey = activeNotif.notificationKey,
-                message = "Resolved via active MessagingStyle notification.",
-            )
+            if (launched) {
+                return ConversationPinResult(
+                    ok = true,
+                    target = target,
+                    label = activeNotif.conversationTitle,
+                    tier = ConversationResolutionTier.ACTIVE_NOTIFICATION_PENDING_INTENT,
+                    launched = true,
+                    notificationKey = activeNotif.notificationKey,
+                    message = "Launched via active notification PendingIntent.",
+                    launchOutcome = ConversationLaunchOutcome.LAUNCH_CONFIRMED,
+                )
+            }
+            failureReasons.add("Active notification PendingIntent unavailable or cancelled")
         }
 
         // Tier B: LauncherApps dynamic/cached shortcut query & launch (when host is permitted).
         val launcherShortcut = findLauncherAppsShortcut(
             packageName = packageName,
-            shortcutId = shortcutId,
-            locusId = locusId,
-            contactName = contactName,
+            shortcutId = effectiveShortcutId,
+            locusId = effectiveLocusId,
+            contactName = effectiveContactName,
         )
         if (launcherShortcut != null) {
             val target = BubbleTarget(
                 packageName = packageName,
                 shortcutId = launcherShortcut.id,
-                locusId = launcherShortcut.locusId?.id ?: locusId,
-                conversationKey = "$packageName:${launcherShortcut.id}",
-                intentUri = intentUri,
+                locusId = launcherShortcut.locusId?.id ?: effectiveLocusId,
+                conversationKey = conversationKey ?: "$packageName:${launcherShortcut.id}",
+                intentUri = effectiveIntentUri ?: launcherShortcut.intent?.toUri(Intent.URI_INTENT_SCHEME),
             )
-            val launched = if (launchImmediately) {
-                startLauncherAppsShortcut(packageName, launcherShortcut.id, boundsPx)
-            } else {
-                false
-            }
             val label = launcherShortcut.shortLabel?.toString()
                 ?: launcherShortcut.longLabel?.toString()
-                ?: contactName
+                ?: effectiveContactName
                 ?: launcherShortcut.id
-            return ConversationPinResult(
-                ok = true,
-                target = target,
-                label = label,
-                tier = ConversationResolutionTier.LAUNCHER_APPS_SHORTCUT,
-                launched = launched,
-                message = "Resolved via Android LauncherApps ShortcutInfo.",
-            )
+            if (!launchImmediately) {
+                return ConversationPinResult(
+                    ok = true,
+                    target = target,
+                    label = label,
+                    tier = ConversationResolutionTier.LAUNCHER_APPS_SHORTCUT,
+                    launched = false,
+                    message = "Resolved via Android LauncherApps ShortcutInfo.",
+                    launchOutcome = ConversationLaunchOutcome.RESOLVED_ONLY,
+                )
+            }
+
+            if (startLauncherAppsShortcut(packageName, launcherShortcut.id, boundsPx)) {
+                return ConversationPinResult(
+                    ok = true,
+                    target = target,
+                    label = label,
+                    tier = ConversationResolutionTier.LAUNCHER_APPS_SHORTCUT,
+                    launched = true,
+                    message = "Launched via Android LauncherApps ShortcutInfo.",
+                    launchOutcome = ConversationLaunchOutcome.LAUNCH_CONFIRMED,
+                )
+            }
+            failureReasons.add("LauncherApps startShortcut failed for ${launcherShortcut.id}")
         }
 
         // Tier C: Explicit intentUri or known deep-link URI templates (`tg://`, `mailto:`, `https://`, etc.).
         val resolvedDeepLink = resolveDeepLinkTemplate(
             packageName = packageName,
-            explicitIntentUri = intentUri,
-            contactName = contactName,
-            shortcutId = shortcutId,
+            explicitIntentUri = effectiveIntentUri,
+            contactName = effectiveContactName,
+            shortcutId = effectiveShortcutId,
         )
         if (resolvedDeepLink != null) {
             val target = BubbleTarget(
                 packageName = packageName,
                 intentUri = resolvedDeepLink,
-                shortcutId = shortcutId,
-                locusId = locusId,
-                conversationKey = conversationKey ?: "$packageName:${shortcutId ?: contactName ?: resolvedDeepLink.hashCode()}",
+                shortcutId = effectiveShortcutId,
+                locusId = effectiveLocusId,
+                conversationKey = conversationKey ?: "$packageName:${effectiveShortcutId ?: effectiveContactName ?: resolvedDeepLink.hashCode()}",
             )
-            val launched = if (launchImmediately) {
-                launchUriTarget(target, boundsPx)
-            } else {
-                false
+            if (!launchImmediately) {
+                return ConversationPinResult(
+                    ok = true,
+                    target = target,
+                    label = effectiveContactName ?: effectiveShortcutId ?: packageName,
+                    tier = ConversationResolutionTier.DEEP_LINK_TEMPLATE,
+                    launched = false,
+                    message = "Resolved via deep-link URI template.",
+                    launchOutcome = ConversationLaunchOutcome.RESOLVED_ONLY,
+                )
             }
-            return ConversationPinResult(
-                ok = true,
-                target = target,
-                label = contactName ?: shortcutId ?: packageName,
-                tier = ConversationResolutionTier.DEEP_LINK_TEMPLATE,
-                launched = launched,
-                message = "Resolved via deep-link URI template.",
-            )
+
+            if (launchUriTarget(target, boundsPx)) {
+                return ConversationPinResult(
+                    ok = true,
+                    target = target,
+                    label = effectiveContactName ?: effectiveShortcutId ?: packageName,
+                    tier = ConversationResolutionTier.DEEP_LINK_TEMPLATE,
+                    launched = true,
+                    message = "Launched via package-scoped deep-link URI.",
+                    launchOutcome = ConversationLaunchOutcome.LAUNCH_CONFIRMED,
+                )
+            }
+            failureReasons.add("Deep-link URI launch failed ($resolvedDeepLink)")
         }
 
         // Tier D: Optional `su 0 dumpsys shortcut` discovery for quiet/non-notified conversations.
-        val discovered = discoverShortcutsViaDumpsys(packageFilter = packageName).firstOrNull { sc ->
-            (shortcutId != null && sc.shortcutId == shortcutId) ||
-                (locusId != null && sc.locusId == locusId) ||
-                (!contactName.isNullOrBlank() && sc.label.contains(contactName, ignoreCase = true))
+        val discovered = discoverShortcutsViaDumpsys(packageFilter = packageName).let { list ->
+            selectBestShortcutMatch(
+                candidates = list,
+                shortcutId = effectiveShortcutId,
+                locusId = effectiveLocusId,
+                contactName = effectiveContactName,
+            )
         }
         if (discovered != null) {
             val target = BubbleTarget(
                 packageName = discovered.packageName,
                 shortcutId = discovered.shortcutId,
-                locusId = discovered.locusId ?: locusId,
-                conversationKey = "${discovered.packageName}:${discovered.shortcutId}",
-                intentUri = discovered.intentUri,
+                locusId = discovered.locusId ?: effectiveLocusId,
+                conversationKey = conversationKey ?: "${discovered.packageName}:${discovered.shortcutId}",
+                intentUri = discovered.intentUri ?: effectiveIntentUri,
             )
-            val launched = if (launchImmediately) {
-                launchShortcutViaTargetOrRoot(target, boundsPx)
-            } else {
-                false
+            val label = discovered.label.ifBlank { effectiveContactName ?: discovered.shortcutId }
+            if (!launchImmediately) {
+                val verificationNote = if (discovered.launchabilityVerified) {
+                    "Resolved via verified shortcut."
+                } else {
+                    "Discovered via dumpsys shortcut (unverified launchability until expanded)."
+                }
+                return ConversationPinResult(
+                    ok = true,
+                    target = target,
+                    label = label,
+                    tier = ConversationResolutionTier.ROOT_DUMPSYS_SHORTCUT,
+                    launched = false,
+                    message = verificationNote,
+                    launchOutcome = ConversationLaunchOutcome.RESOLVED_ONLY,
+                )
             }
-            return ConversationPinResult(
-                ok = true,
-                target = target,
-                label = discovered.label.ifBlank { contactName ?: discovered.shortcutId },
-                tier = ConversationResolutionTier.ROOT_DUMPSYS_SHORTCUT,
-                launched = launched,
-                message = "Resolved via rooted dumpsys shortcut discovery.",
-            )
+
+            if (launchDiscoveredShortcutDirectly(target, boundsPx)) {
+                return ConversationPinResult(
+                    ok = true,
+                    target = target,
+                    label = label,
+                    tier = ConversationResolutionTier.ROOT_DUMPSYS_SHORTCUT,
+                    launched = true,
+                    message = "Launched via discovered shortcut intent.",
+                    launchOutcome = ConversationLaunchOutcome.LAUNCH_CONFIRMED,
+                )
+            }
+            failureReasons.add("Discovered dumpsys shortcut ${discovered.shortcutId} is not directly launchable")
         }
 
         // Tier E: Previously observed conversation metadata from NotificationListener recent history.
         val recent = BubbleNotificationListenerService.listKnownConversations(includeInactiveRecent = true)
-            .firstOrNull { conv ->
-                matchesConversation(conv, packageName, shortcutId, locusId, conversationKey, contactName)
+            .filter { it.packageName == packageName }
+            .let { candidates ->
+                selectBestConversationMatch(
+                    candidates = candidates,
+                    notificationKey = notificationKey,
+                    conversationKey = conversationKey,
+                    shortcutId = effectiveShortcutId,
+                    locusId = effectiveLocusId,
+                    contactName = effectiveContactName,
+                )
             }
         if (recent != null) {
+            val recentShortcutId = recent.shortcutId ?: effectiveShortcutId
+            val recentDeepLink = resolveDeepLinkTemplate(
+                packageName = recent.packageName,
+                explicitIntentUri = effectiveIntentUri,
+                contactName = recent.conversationTitle,
+                shortcutId = recentShortcutId,
+            )
             val target = BubbleTarget(
                 packageName = recent.packageName,
-                shortcutId = recent.shortcutId ?: shortcutId,
-                locusId = recent.locusId ?: locusId,
+                shortcutId = recentShortcutId,
+                locusId = recent.locusId ?: effectiveLocusId,
                 conversationKey = recent.notificationKey,
+                intentUri = recentDeepLink,
             )
-            val launched = if (launchImmediately) {
-                launchShortcutViaTargetOrRoot(target, boundsPx)
-            } else {
-                false
+            if (!launchImmediately) {
+                return ConversationPinResult(
+                    ok = true,
+                    target = target,
+                    label = recent.conversationTitle,
+                    tier = ConversationResolutionTier.RECENT_NOTIFICATION_METADATA,
+                    launched = false,
+                    notificationKey = recent.notificationKey,
+                    message = "Resolved via cached recent conversation metadata.",
+                    launchOutcome = ConversationLaunchOutcome.RESOLVED_ONLY,
+                )
             }
-            return ConversationPinResult(
-                ok = true,
-                target = target,
-                label = recent.conversationTitle,
-                tier = ConversationResolutionTier.RECENT_NOTIFICATION_METADATA,
-                launched = launched,
-                notificationKey = recent.notificationKey,
-                message = "Resolved via cached recent conversation metadata.",
-            )
+
+            if (launchDiscoveredShortcutDirectly(target, boundsPx)) {
+                return ConversationPinResult(
+                    ok = true,
+                    target = target,
+                    label = recent.conversationTitle,
+                    tier = ConversationResolutionTier.RECENT_NOTIFICATION_METADATA,
+                    launched = true,
+                    notificationKey = recent.notificationKey,
+                    message = "Launched via cached recent conversation shortcut/URI.",
+                    launchOutcome = ConversationLaunchOutcome.LAUNCH_CONFIRMED,
+                )
+            }
+            failureReasons.add("Cached recent conversation metadata had no active launch intent")
         }
 
-        // Tier F: Graceful fallback to installed app launcher if package exists.
+        // Tier F: Explicit fallback to installed app launcher if package exists.
         val appLaunchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
         if (appLaunchIntent != null) {
             val target = BubbleTarget(
                 packageName = packageName,
-                shortcutId = shortcutId,
-                locusId = locusId,
-                conversationKey = conversationKey ?: "$packageName:${contactName ?: "main"}",
+                shortcutId = effectiveShortcutId,
+                locusId = effectiveLocusId,
+                conversationKey = conversationKey ?: "$packageName:${effectiveContactName ?: "main"}",
+                intentUri = effectiveIntentUri,
             )
-            val launched = if (launchImmediately) {
-                freeformLauncher.launchInFreeform(target).ok
-            } else {
-                false
-            }
             val appLabel = getAppLabel(packageName)
-            return ConversationPinResult(
-                ok = true,
-                target = target,
-                label = contactName ?: appLabel ?: packageName,
-                tier = ConversationResolutionTier.APP_FALLBACK,
-                launched = launched,
-                message = "Conversation shortcut not active; fell back to app entry for $packageName.",
+            if (!launchImmediately) {
+                return ConversationPinResult(
+                    ok = true,
+                    target = target,
+                    label = effectiveContactName ?: appLabel ?: packageName,
+                    tier = ConversationResolutionTier.APP_FALLBACK,
+                    launched = false,
+                    message = "Conversation shortcut not active; resolved app entry fallback for $packageName.",
+                    launchOutcome = ConversationLaunchOutcome.RESOLVED_ONLY,
+                )
+            }
+
+            val launchResult = freeformLauncher.launchInFreeform(
+                BubbleTarget(packageName = packageName),
             )
+            if (launchResult.ok) {
+                return ConversationPinResult(
+                    ok = true,
+                    target = target,
+                    label = effectiveContactName ?: appLabel ?: packageName,
+                    tier = ConversationResolutionTier.APP_FALLBACK,
+                    launched = true,
+                    taskId = launchResult.taskId,
+                    message = "Direct thread unavailable; opened app entry for $packageName.",
+                    launchOutcome = ConversationLaunchOutcome.FALLBACK_LAUNCHED,
+                )
+            }
+            failureReasons.add(launchResult.notice ?: "App fallback launch failed for $packageName")
         }
 
         return ConversationPinResult(
             ok = false,
             tier = ConversationResolutionTier.NOT_FOUND,
-            message = "No conversation shortcut, deep-link, or installed package found for $packageName.",
+            launched = false,
+            launchOutcome = ConversationLaunchOutcome.FAILED,
+            message = failureReasons.joinToString("; ")
+                .ifBlank { "No launchable conversation shortcut, deep-link, or installed package found for $packageName." },
         )
     }
 
     /**
      * Launches an already-staged conversation [BubbleTarget] into its specific thread when
-     * expanding from `collapsed_dock`.
+     * expanding from `collapsed_dock`, preserving optional [contactName] and [notificationKey].
      */
-    fun launchConversation(target: BubbleTarget, boundsPx: Rect? = null): ConversationPinResult {
+    fun launchConversation(
+        target: BubbleTarget,
+        boundsPx: Rect? = null,
+        contactName: String? = null,
+        notificationKey: String? = null,
+    ): ConversationPinResult {
         return pinConversationOnDemand(
             packageName = target.packageName,
             shortcutId = target.shortcutId,
             locusId = target.locusId,
             conversationKey = target.conversationKey,
             intentUri = target.intentUri,
+            contactName = contactName,
             launchImmediately = true,
             boundsPx = boundsPx,
+            notificationKey = notificationKey,
         )
     }
 
@@ -422,6 +607,8 @@ class ConversationTargetResolver(
             // 2. Dynamic shortcuts (LauncherApps + optional root dumpsys shortcut).
             val shortcuts = discoverAllDynamicShortcuts(packageFilter)
             for (sc in shortcuts) {
+                val appLabel = getAppLabel(sc.packageName) ?: sc.packageName
+                val subtitle = if (sc.launchabilityVerified) appLabel else "$appLabel · unverified shortcut"
                 val item = AvailableTargetInfo(
                     kind = BubbleKind.CONVERSATION,
                     target = BubbleTarget(
@@ -432,7 +619,7 @@ class ConversationTargetResolver(
                         intentUri = sc.intentUri,
                     ),
                     label = sc.label.ifBlank { sc.shortcutId },
-                    subtitle = getAppLabel(sc.packageName) ?: sc.packageName,
+                    subtitle = subtitle,
                     resizeable = freeformLauncher.checkTargetResizability(sc.packageName).isResizable,
                     source = TargetSource.DYNAMIC_SHORTCUT,
                     unreadCount = 0,
@@ -498,6 +685,7 @@ class ConversationTargetResolver(
 
     /**
      * Discovers dynamic & cached shortcuts via `su 0 dumpsys shortcut`, cached for [SHORTCUT_CACHE_TTL_MS].
+     * Entries from `dumpsys` are explicitly marked `launchabilityVerified = false`.
      */
     fun discoverShortcutsViaDumpsys(
         packageFilter: String? = null,
@@ -560,6 +748,8 @@ class ConversationTargetResolver(
                 locusId = info.locusId?.id,
                 intentUri = info.intent?.toUri(Intent.URI_INTENT_SCHEME),
                 isDynamic = info.isDynamic,
+                launchabilityVerified = true,
+                source = "launcher_apps",
             )
         }
     }
@@ -586,14 +776,26 @@ class ConversationTargetResolver(
         val shortcuts = runCatching {
             launcherApps.getShortcuts(query, Process.myUserHandle())
         }.getOrNull().orEmpty()
-        return shortcuts.firstOrNull { info ->
-            (shortcutId != null && info.id == shortcutId) ||
-                (locusId != null && info.locusId?.id == locusId) ||
-                (!contactName.isNullOrBlank() && (
-                    info.shortLabel?.toString()?.contains(contactName, ignoreCase = true) == true ||
-                        info.longLabel?.toString()?.contains(contactName, ignoreCase = true) == true
-                    ))
+        if (shortcuts.isEmpty()) return null
+
+        // Deterministic priority: exact shortcutId -> exact locusId -> exact label -> substring label.
+        if (!shortcutId.isNullOrBlank()) {
+            shortcuts.firstOrNull { it.id == shortcutId }?.let { return it }
         }
+        if (!locusId.isNullOrBlank()) {
+            shortcuts.firstOrNull { it.locusId?.id == locusId }?.let { return it }
+        }
+        if (!contactName.isNullOrBlank()) {
+            shortcuts.firstOrNull {
+                it.shortLabel?.toString().equals(contactName, ignoreCase = true) ||
+                    it.longLabel?.toString().equals(contactName, ignoreCase = true)
+            }?.let { return it }
+            shortcuts.firstOrNull {
+                it.shortLabel?.toString()?.contains(contactName, ignoreCase = true) == true ||
+                    it.longLabel?.toString()?.contains(contactName, ignoreCase = true) == true
+            }?.let { return it }
+        }
+        return null
     }
 
     private fun startLauncherAppsShortcut(
@@ -621,19 +823,47 @@ class ConversationTargetResolver(
         }.getOrDefault(false)
     }
 
+    /**
+     * Launches a conversation deep-link URI while preventing recapture by our own
+     * [LinkInterceptActivity] when the URI uses `http://` or `https://` (e.g. `https://wa.me/...`).
+     */
     private fun launchUriTarget(target: BubbleTarget, boundsPx: Rect?): Boolean {
-        val uri = target.intentUri ?: return false
+        val uri = target.intentUri?.trim()?.takeIf { it.isNotEmpty() } ?: return false
         val intent = runCatching {
-            if (uri.startsWith("intent:")) {
+            if (uri.startsWith("intent:", ignoreCase = true)) {
                 Intent.parseUri(uri, Intent.URI_INTENT_SCHEME)
             } else {
-                Intent(Intent.ACTION_VIEW, Uri.parse(uri)).apply {
-                    if (target.packageName.isNotBlank() && !uri.startsWith("http://") && !uri.startsWith("https://")) {
-                        setPackage(target.packageName)
-                    }
-                }
+                Intent(Intent.ACTION_VIEW, Uri.parse(uri))
             }
         }.getOrNull() ?: return false
+
+        val isWebUri = uri.startsWith("http://", ignoreCase = true) || uri.startsWith("https://", ignoreCase = true)
+        if (target.packageName.isNotBlank() && intent.component == null) {
+            if (!isWebUri) {
+                intent.setPackage(target.packageName)
+            } else {
+                // First try scoping the HTTPS deep link to the target messaging package itself
+                // (e.g. com.whatsapp handling https://wa.me/...), otherwise resolve a non-self handler.
+                val scopedIntent = Intent(intent).setPackage(target.packageName)
+                val targetHandlesIt = runCatching {
+                    context.packageManager.resolveActivity(
+                        scopedIntent,
+                        PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()),
+                    ) != null
+                }.getOrDefault(false)
+                if (targetHandlesIt) {
+                    intent.setPackage(target.packageName)
+                } else {
+                    val external = resolveNonSelfActivity(intent) ?: return false
+                    intent.component = external
+                }
+            }
+        }
+
+        // Guard: never allow a conversation URI launch to loop back into Sol:OS Bubbles itself.
+        if (intent.component?.packageName == context.packageName || intent.`package` == context.packageName) {
+            return false
+        }
 
         val options = ActivityOptions.makeBasic().apply {
             if (boundsPx != null) {
@@ -647,14 +877,32 @@ class ConversationTargetResolver(
                 }
             }
         }
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return runCatching {
             context.startActivity(intent, options.toBundle())
             true
         }.getOrDefault(false)
     }
 
-    private fun launchShortcutViaTargetOrRoot(target: BubbleTarget, boundsPx: Rect?): Boolean {
+    private fun resolveNonSelfActivity(intent: Intent): ComponentName? {
+        val candidates = runCatching {
+            context.packageManager.queryIntentActivities(
+                intent,
+                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()),
+            )
+        }.getOrDefault(emptyList())
+        val match = candidates.firstOrNull { ri ->
+            val pkg = ri.activityInfo?.packageName
+            !pkg.isNullOrBlank() && pkg != context.packageName && ri.activityInfo.exported
+        } ?: return null
+        return ComponentName(match.activityInfo.packageName, match.activityInfo.name)
+    }
+
+    /**
+     * Attempts direct shortcut or URI launch ONLY — never silently falls back to launching the
+     * app's home screen so tier fallthrough to [ConversationResolutionTier.APP_FALLBACK] stays honest.
+     */
+    private fun launchDiscoveredShortcutDirectly(target: BubbleTarget, boundsPx: Rect?): Boolean {
         if (!target.shortcutId.isNullOrBlank() &&
             startLauncherAppsShortcut(target.packageName, target.shortcutId!!, boundsPx)
         ) {
@@ -663,25 +911,53 @@ class ConversationTargetResolver(
         if (!target.intentUri.isNullOrBlank() && launchUriTarget(target, boundsPx)) {
             return true
         }
-        return freeformLauncher.launchInFreeform(target).ok
+        return false
     }
 
-    private fun matchesConversation(
-        conv: ActiveConversationNotification,
-        packageName: String,
+    private fun selectBestConversationMatch(
+        candidates: List<ActiveConversationNotification>,
+        notificationKey: String?,
+        conversationKey: String?,
         shortcutId: String?,
         locusId: String?,
-        conversationKey: String?,
         contactName: String?,
-    ): Boolean {
-        if (conv.packageName != packageName) return false
-        if (!conversationKey.isNullOrBlank() && conv.notificationKey == conversationKey) return true
-        if (!shortcutId.isNullOrBlank() && conv.shortcutId == shortcutId) return true
-        if (!locusId.isNullOrBlank() && conv.locusId == locusId) return true
-        if (!contactName.isNullOrBlank() && conv.conversationTitle.contains(contactName, ignoreCase = true)) {
-            return true
+    ): ActiveConversationNotification? {
+        if (candidates.isEmpty()) return null
+        val keyLookup = notificationKey?.takeIf { it.isNotBlank() } ?: conversationKey?.takeIf { it.isNotBlank() }
+        if (keyLookup != null) {
+            candidates.firstOrNull { it.notificationKey == keyLookup }?.let { return it }
         }
-        return false
+        if (!shortcutId.isNullOrBlank()) {
+            candidates.firstOrNull { it.shortcutId == shortcutId }?.let { return it }
+        }
+        if (!locusId.isNullOrBlank()) {
+            candidates.firstOrNull { it.locusId == locusId }?.let { return it }
+        }
+        if (!contactName.isNullOrBlank()) {
+            candidates.firstOrNull { it.conversationTitle.equals(contactName, ignoreCase = true) }?.let { return it }
+            candidates.firstOrNull { it.conversationTitle.contains(contactName, ignoreCase = true) }?.let { return it }
+        }
+        return null
+    }
+
+    private fun selectBestShortcutMatch(
+        candidates: List<DiscoveredShortcut>,
+        shortcutId: String?,
+        locusId: String?,
+        contactName: String?,
+    ): DiscoveredShortcut? {
+        if (candidates.isEmpty()) return null
+        if (!shortcutId.isNullOrBlank()) {
+            candidates.firstOrNull { it.shortcutId == shortcutId }?.let { return it }
+        }
+        if (!locusId.isNullOrBlank()) {
+            candidates.firstOrNull { it.locusId == locusId }?.let { return it }
+        }
+        if (!contactName.isNullOrBlank()) {
+            candidates.firstOrNull { it.label.equals(contactName, ignoreCase = true) }?.let { return it }
+            candidates.firstOrNull { it.label.contains(contactName, ignoreCase = true) }?.let { return it }
+        }
+        return null
     }
 
     private fun getAppLabel(packageName: String): String? {
@@ -710,7 +986,12 @@ class ConversationTargetResolver(
         private val SHORT_LABEL_REGEX = Regex("""shortLabel=([^,\n}]+)""")
         private val LONG_LABEL_REGEX = Regex("""longLabel=([^,\n}]+)""")
         private val LOCUS_ID_REGEX = Regex("""locusId=LocusId\[([^\]]+)]|locusId=([^\s,}]+)""")
-        private val INTENT_URI_REGEX = Regex("""intent=\{\s*([^}]+)\s*\}""")
+        private val REDACTED_LOCUS_REGEX = Regex("""^\d+_chars$""")
+        private val LEGACY_INTENT_REGEX = Regex("""intent=\{\s*([^}]+)\s*\}""")
+        private val ANDROID13_INTENT_BLOCK_REGEX = Regex("""Intent\s*\{\s*([^}]+)\s*\}""")
+        private val INTENT_DAT_REGEX = Regex("""\bdat=([^\s}]+)""")
+        private val INTENT_ACT_REGEX = Regex("""\bact=([^\s}]+)""")
+        private val INTENT_CMP_REGEX = Regex("""\bcmp=([^\s}]+)""")
 
         /**
          * Resolves known deep-link URI templates (`tg://`, `mailto:`, `https://`, `sms:`,
@@ -724,13 +1005,13 @@ class ConversationTargetResolver(
         ): String? {
             if (!explicitIntentUri.isNullOrBlank()) {
                 val trimmed = explicitIntentUri.trim()
-                if (trimmed.startsWith("tg://") ||
-                    trimmed.startsWith("mailto:") ||
-                    trimmed.startsWith("https://") ||
-                    trimmed.startsWith("http://") ||
-                    trimmed.startsWith("sms:") ||
-                    trimmed.startsWith("smsto:") ||
-                    trimmed.startsWith("intent:") ||
+                if (trimmed.startsWith("tg://", ignoreCase = true) ||
+                    trimmed.startsWith("mailto:", ignoreCase = true) ||
+                    trimmed.startsWith("https://", ignoreCase = true) ||
+                    trimmed.startsWith("http://", ignoreCase = true) ||
+                    trimmed.startsWith("sms:", ignoreCase = true) ||
+                    trimmed.startsWith("smsto:", ignoreCase = true) ||
+                    trimmed.startsWith("intent:", ignoreCase = true) ||
                     trimmed.contains("://")
                 ) {
                     return trimmed
@@ -743,8 +1024,10 @@ class ConversationTargetResolver(
                     val clean = handle.removePrefix("@")
                     if (clean.all { it.isDigit() }) {
                         "tg://openmessage?user_id=$clean"
-                    } else {
+                    } else if (!clean.contains(' ')) {
                         "tg://resolve?domain=$clean"
+                    } else {
+                        null
                     }
                 }
                 packageName == "com.google.android.gm" || packageName.contains("mail", ignoreCase = true) -> {
@@ -763,8 +1046,9 @@ class ConversationTargetResolver(
         }
 
         /**
-         * Pure parser for Android 13 `dumpsys shortcut` output to discover dynamic and cached
-         * conversation [ShortcutInfo] entries without needing `LauncherApps` host privileges.
+         * Pure parser for Android 13 `dumpsys shortcut` output supporting both AOSP 13
+         * `intents=[Intent { ... }]` (single-line or multi-line) and legacy `intent={ ... }`.
+         * All dump-derived entries are marked `launchabilityVerified = false`.
          */
         fun parseDumpsysShortcutOutput(
             output: String,
@@ -779,6 +1063,25 @@ class ConversationTargetResolver(
             var activeLocus: String? = null
             var activeIntentUri: String? = null
             var activeIsDynamic = false
+
+            fun extractIntentUriFromLine(line: String): String? {
+                // 1. Android 13 format: `intents=[Intent { act=... dat=... cmp=... }]` or `Intent { ... }`.
+                ANDROID13_INTENT_BLOCK_REGEX.findAll(line).forEach { blockMatch ->
+                    extractUriFromIntentBody(blockMatch.groupValues[1])?.let { return it }
+                }
+                // 2. Legacy/synthetic format: `intent={ dat=... }`.
+                LEGACY_INTENT_REGEX.find(line)?.let { match ->
+                    extractUriFromIntentBody(match.groupValues[1])?.let { return it }
+                }
+                return null
+            }
+
+            fun extractSanitizedLocus(line: String): String? {
+                val match = LOCUS_ID_REGEX.find(line) ?: return null
+                val raw = match.groupValues[1].ifBlank { match.groupValues[2] }.trim()
+                if (raw.isEmpty() || REDACTED_LOCUS_REGEX.matches(raw)) return null
+                return raw
+            }
 
             fun flushCurrent() {
                 val pkg = currentPackage
@@ -797,6 +1100,8 @@ class ConversationTargetResolver(
                                 locusId = activeLocus,
                                 intentUri = activeIntentUri,
                                 isDynamic = activeIsDynamic,
+                                launchabilityVerified = false,
+                                source = "dumpsys_unverified",
                             ),
                         )
                     }
@@ -823,9 +1128,8 @@ class ConversationTargetResolver(
                     activeIsDynamic = line.contains("Dy") || line.contains("Ca") || line.contains("dynamic", ignoreCase = true)
                     SHORT_LABEL_REGEX.find(line)?.let { activeShortLabel = it.groupValues[1].trim() }
                     LONG_LABEL_REGEX.find(line)?.let { activeLongLabel = it.groupValues[1].trim() }
-                    LOCUS_ID_REGEX.find(line)?.let { m ->
-                        activeLocus = m.groupValues[1].ifBlank { m.groupValues[2] }.takeIf { it.isNotBlank() }
-                    }
+                    extractSanitizedLocus(line)?.let { activeLocus = it }
+                    extractIntentUriFromLine(line)?.let { activeIntentUri = it }
                     continue
                 }
 
@@ -837,23 +1141,34 @@ class ConversationTargetResolver(
                         LONG_LABEL_REGEX.find(line)?.let { activeLongLabel = it.groupValues[1].trim() }
                     }
                     if (activeLocus == null) {
-                        LOCUS_ID_REGEX.find(line)?.let { m ->
-                            activeLocus = m.groupValues[1].ifBlank { m.groupValues[2] }.takeIf { it.isNotBlank() }
-                        }
+                        extractSanitizedLocus(line)?.let { activeLocus = it }
                     }
-                    if (activeIntentUri == null && line.contains("intent={")) {
-                        INTENT_URI_REGEX.find(line)?.let { m ->
-                            val raw = m.groupValues[1]
-                            val dat = Regex("""dat=([^\s]+)""").find(raw)?.groupValues?.get(1)
-                            if (!dat.isNullOrBlank()) {
-                                activeIntentUri = dat
-                            }
-                        }
+                    if (activeIntentUri == null &&
+                        (line.contains("intents=") || line.contains("Intent {") || line.contains("intent={"))
+                    ) {
+                        extractIntentUriFromLine(line)?.let { activeIntentUri = it }
                     }
                 }
             }
             flushCurrent()
             return discovered
+        }
+
+        private fun extractUriFromIntentBody(body: String): String? {
+            val dat = INTENT_DAT_REGEX.find(body)?.groupValues?.get(1)?.trim()
+            if (!dat.isNullOrBlank() && !dat.equals("(has", ignoreCase = true)) {
+                return dat
+            }
+            val cmp = INTENT_CMP_REGEX.find(body)?.groupValues?.get(1)?.trim()
+            val act = INTENT_ACT_REGEX.find(body)?.groupValues?.get(1)?.trim()
+            if (!cmp.isNullOrBlank()) {
+                return buildString {
+                    append("intent:#Intent;")
+                    if (!act.isNullOrBlank()) append("action=").append(act).append(';')
+                    append("component=").append(cmp).append(";end")
+                }
+            }
+            return null
         }
     }
 }

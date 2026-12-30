@@ -13,15 +13,17 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
-import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Reactive event fan-out subscribing to [BubbleStateEngine.events] and broadcasting to:
- *  (a) connected HTTP SSE subscribers (`GET /v1/events`),
+ *  (a) connected HTTP SSE subscribers (`GET /v1/events`) with atomic replay+subscribe & bounded queues,
  *  (b) in-process local listeners, and
- *  (c) structured ADB logcat (`SolOsBubblesEvent`) + broadcast intent `com.daylight.solos.bubbles.EVENT`.
+ *  (c) compact metadata-only logcat marker + package-scoped internal broadcast (`com.daylight.solos.bubbles.EVENT`).
  */
 class WorkspaceEventBus(
     private val engine: BubbleStateEngine,
@@ -31,27 +33,51 @@ class WorkspaceEventBus(
         fun onEvent(event: ReactiveEvent)
     }
 
-    class SseSubscriber(
+    /**
+     * Bounded per-client SSE subscription returned by [subscribeSse].
+     * [initialFrames] holds all missed events captured atomically at registration time;
+     * [liveQueue] holds strictly subsequent events dispatched after registration with zero gap.
+     */
+    class SseSubscription internal constructor(
         val id: String,
-        private val sendFrame: (String) -> Boolean,
+        val initialFrames: List<String>,
+        val liveQueue: LinkedBlockingQueue<String>,
+        val resyncRequired: Boolean,
+        private val closed: AtomicBoolean = AtomicBoolean(false),
     ) {
-        fun send(frame: String): Boolean = runCatching { sendFrame(frame) }.getOrDefault(false)
+        fun isClosed(): Boolean = closed.get()
+
+        internal fun offerLiveFrame(frame: String): Boolean {
+            if (closed.get()) return false
+            val accepted = liveQueue.offer(frame)
+            if (!accepted) {
+                // Slow consumer overflowed its bounded queue — evict rather than stall the bus.
+                closed.set(true)
+            }
+            return accepted
+        }
+
+        internal fun markClosed() {
+            closed.set(true)
+        }
     }
 
     val events: SharedFlow<ReactiveEvent> = engine.events
 
     private val started = AtomicBoolean(false)
     private var collectorJob: Job? = null
+
     @Volatile
     private var appContext: Context? = null
 
+    private val busLock = Any()
     private val listeners = CopyOnWriteArraySet<EventListener>()
-    private val sseSubscribers = CopyOnWriteArraySet<SseSubscriber>()
-    private val recentBuffer = CopyOnWriteArrayList<ReactiveEvent>()
+    private val sseSubscriptions = LinkedHashSet<SseSubscription>()
+    private val recentBuffer = ArrayDeque<ReactiveEvent>(MAX_RECENT_EVENTS)
 
     fun start(context: Context? = null) {
         if (context != null) {
-            appContext = context.applicationContext
+            appContext = context.applicationContext ?: context
         }
         if (!started.compareAndSet(false, true)) return
         collectorJob = scope.launch {
@@ -65,7 +91,12 @@ class WorkspaceEventBus(
         started.set(false)
         collectorJob?.cancel()
         collectorJob = null
-        sseSubscribers.clear()
+        synchronized(busLock) {
+            for (sub in sseSubscriptions) {
+                sub.markClosed()
+            }
+            sseSubscriptions.clear()
+        }
     }
 
     fun addListener(listener: EventListener) {
@@ -76,21 +107,71 @@ class WorkspaceEventBus(
         listeners.remove(listener)
     }
 
-    fun addSseSubscriber(subscriber: SseSubscriber) {
-        sseSubscribers.add(subscriber)
+    /**
+     * Atomically captures replay frames for [lastEventId] AND registers the live subscriber under
+     * the same lock so no event can ever be dropped or duplicated between replay and live stream.
+     *
+     * Returns `null` if [MAX_SSE_SUBSCRIBERS] is already reached.
+     */
+    fun subscribeSse(
+        subId: String,
+        lastEventId: String?,
+        queueCapacity: Int = DEFAULT_SSE_QUEUE_CAPACITY,
+    ): SseSubscription? {
+        synchronized(busLock) {
+            if (sseSubscriptions.size >= MAX_SSE_SUBSCRIBERS) {
+                return null
+            }
+
+            val initialFrames = mutableListOf<String>()
+            var resyncRequired = false
+
+            if (!lastEventId.isNullOrBlank()) {
+                val idx = recentBuffer.indexOfFirst { it.eventId == lastEventId }
+                if (idx >= 0) {
+                    for (i in (idx + 1) until recentBuffer.size) {
+                        initialFrames.add(formatSseFrame(recentBuffer[i]))
+                    }
+                } else {
+                    // Cursor is unknown or evicted from retained history: emit explicit resync signal.
+                    resyncRequired = true
+                    val oldestId = recentBuffer.firstOrNull()?.eventId
+                    val newestId = recentBuffer.lastOrNull()?.eventId
+                    initialFrames.add(formatResyncFrame(lastEventId, oldestId, newestId))
+                    for (evt in recentBuffer) {
+                        initialFrames.add(formatSseFrame(evt))
+                    }
+                }
+            }
+
+            val subscription = SseSubscription(
+                id = subId,
+                initialFrames = initialFrames,
+                liveQueue = LinkedBlockingQueue(queueCapacity.coerceAtLeast(8)),
+                resyncRequired = resyncRequired,
+            )
+            sseSubscriptions.add(subscription)
+            return subscription
+        }
     }
 
-    fun removeSseSubscriber(subscriber: SseSubscriber) {
-        sseSubscribers.remove(subscriber)
+    fun unsubscribeSse(subscription: SseSubscription) {
+        subscription.markClosed()
+        synchronized(busLock) {
+            sseSubscriptions.remove(subscription)
+        }
     }
 
-    fun sseSubscriberCount(): Int = sseSubscribers.size
+    fun sseSubscriberCount(): Int = synchronized(busLock) { sseSubscriptions.size }
 
-    fun recentEventsSince(lastEventId: String?): List<ReactiveEvent> {
-        val snapshot = recentBuffer.toList()
+    fun recentEventsSince(lastEventId: String?): List<ReactiveEvent> = synchronized(busLock) {
         if (lastEventId.isNullOrBlank()) return emptyList()
-        val idx = snapshot.indexOfFirst { it.eventId == lastEventId }
-        return if (idx >= 0 && idx + 1 < snapshot.size) snapshot.subList(idx + 1, snapshot.size) else emptyList()
+        val idx = recentBuffer.indexOfFirst { it.eventId == lastEventId }
+        if (idx >= 0 && idx + 1 < recentBuffer.size) {
+            recentBuffer.subList(idx + 1, recentBuffer.size).toList()
+        } else {
+            emptyList()
+        }
     }
 
     fun formatSseFrame(event: ReactiveEvent): String {
@@ -99,41 +180,59 @@ class WorkspaceEventBus(
         return "id: ${event.eventId}\nevent: $eventName\ndata: $json\n\n"
     }
 
-    internal fun dispatchEvent(event: ReactiveEvent) {
-        recentBuffer.add(event)
-        while (recentBuffer.size > MAX_RECENT_EVENTS) {
-            recentBuffer.removeAt(0)
-        }
+    private fun formatResyncFrame(
+        requestedEventId: String,
+        oldestRetainedEventId: String?,
+        newestRetainedEventId: String?,
+    ): String {
+        val data = buildJsonObject {
+            put("reason", "CURSOR_EXPIRED_OR_UNKNOWN")
+            put("requestedLastEventId", requestedEventId)
+            if (oldestRetainedEventId != null) put("oldestAvailableEventId", oldestRetainedEventId)
+            if (newestRetainedEventId != null) put("newestAvailableEventId", newestRetainedEventId)
+        }.toString()
+        return "event: resync_required\ndata: $data\n\n"
+    }
 
+    internal fun dispatchEvent(event: ReactiveEvent) {
         val json = BubblesJson.encodeToString(ReactiveEvent.serializer(), event)
         val eventName = eventTypeWireName(event.type)
         val sseFrame = "id: ${event.eventId}\nevent: $eventName\ndata: $json\n\n"
 
-        // (a) Fan out to connected HTTP SSE subscribers, evicting disconnected sockets.
-        val deadSubscribers = mutableListOf<SseSubscriber>()
-        for (sub in sseSubscribers) {
-            if (!sub.send(sseFrame)) {
-                deadSubscribers.add(sub)
+        // (a) Atomically append to replay ring buffer and enqueue into each subscriber's bounded queue.
+        synchronized(busLock) {
+            recentBuffer.addLast(event)
+            while (recentBuffer.size > MAX_RECENT_EVENTS) {
+                recentBuffer.removeFirst()
+            }
+            val iter = sseSubscriptions.iterator()
+            while (iter.hasNext()) {
+                val sub = iter.next()
+                if (!sub.offerLiveFrame(sseFrame)) {
+                    iter.remove()
+                }
             }
         }
-        if (deadSubscribers.isNotEmpty()) {
-            sseSubscribers.removeAll(deadSubscribers.toSet())
-        }
 
-        // (b) Fan out to local listeners.
+        // (b) Fan out to in-process listeners outside the lock.
         for (listener in listeners) {
             runCatching { listener.onEvent(event) }
         }
 
-        // (c) Emit structured ADB logcat line + Android broadcast intent.
-        runCatching { Log.i(LOGCAT_TAG, json) }
+        // (c) Compact metadata-only logcat line (never leak private payloads) + package-scoped broadcast.
+        runCatching {
+            Log.i(
+                LOGCAT_TAG,
+                "eventId=${event.eventId} type=$eventName bubbleId=${event.payload.bubbleId ?: "-"}",
+            )
+        }
         val ctx = appContext
         if (ctx != null) {
             runCatching {
                 val broadcast = Intent(ACTION_EVENT).apply {
+                    setPackage(ctx.packageName)
                     putExtra(EXTRA_EVENT_ID, event.eventId)
                     putExtra(EXTRA_EVENT_TYPE, eventName)
-                    putExtra(EXTRA_EVENT_JSON, json)
                 }
                 ctx.sendBroadcast(broadcast)
             }
@@ -153,7 +252,9 @@ class WorkspaceEventBus(
         const val ACTION_EVENT: String = "com.daylight.solos.bubbles.EVENT"
         const val EXTRA_EVENT_ID: String = "event_id"
         const val EXTRA_EVENT_TYPE: String = "event_type"
-        const val EXTRA_EVENT_JSON: String = "event_json"
-        private const val MAX_RECENT_EVENTS: Int = 32
+
+        private const val MAX_RECENT_EVENTS: Int = 128
+        private const val MAX_SSE_SUBSCRIBERS: Int = 16
+        private const val DEFAULT_SSE_QUEUE_CAPACITY: Int = 64
     }
 }

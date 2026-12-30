@@ -1,5 +1,6 @@
 package com.daylight.solos.bubbles.core
 
+import com.daylight.solos.bubbles.core.audit.AuditOutcome
 import com.daylight.solos.bubbles.core.audit.AuditRingBuffer
 import com.daylight.solos.bubbles.core.engine.BubbleStateEngine
 import com.daylight.solos.bubbles.core.model.ActorKind
@@ -18,11 +19,13 @@ import com.daylight.solos.bubbles.core.model.MicroToolType
 import com.daylight.solos.bubbles.core.model.MonochromeIcon
 import com.daylight.solos.bubbles.core.model.PinPolicy
 import com.daylight.solos.bubbles.core.model.PresentationMode
+import com.daylight.solos.bubbles.core.model.PresetApplyMode
 import com.daylight.solos.bubbles.core.model.PresetBubbleSpec
 import com.daylight.solos.bubbles.core.model.RailState
 import com.daylight.solos.bubbles.core.model.ReactiveEvent
 import com.daylight.solos.bubbles.core.model.ReactiveEventType
 import com.daylight.solos.bubbles.core.model.StatusGlyph
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -30,6 +33,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class BubbleStateEngineTest {
@@ -68,9 +72,10 @@ class BubbleStateEngineTest {
             actor = ActorKind.HUMAN,
         )
         assertTrue(link1.ok)
-        val linkId = link1.value!!.id
-        assertEquals(LinkLoadState.QUEUED, link1.value!!.target.link?.loadState)
-        assertEquals(StatusGlyph.LOADING, link1.value!!.statusGlyph)
+        val linkBubble = link1.value!!
+        val linkId = linkBubble.id
+        assertEquals(LinkLoadState.QUEUED, linkBubble.target.link?.loadState)
+        assertEquals(StatusGlyph.LOADING, linkBubble.statusGlyph)
 
         // Staging same canonical URL with different tracking params deduplicates cleanly
         val linkDup = engine.openLink(
@@ -101,10 +106,23 @@ class BubbleStateEngineTest {
         assertEquals(100, ready.value?.target?.link?.loadProgress)
         assertEquals(5, ready.value?.target?.link?.readingTimeMin)
 
+        // Reopening an already-READY link preserves StatusGlyph.IDLE (no contradictory loading spinner)
+        val reopenedReady = engine.openLink(
+            url = "https://daylightcomputer.com/blog/livepaper?id=42",
+            readerMode = true,
+            actor = ActorKind.HUMAN,
+        )
+        assertTrue(reopenedReady.ok)
+        val reopenedBubble = reopenedReady.value!!
+        assertEquals(linkId, reopenedBubble.id)
+        assertEquals(LinkLoadState.READY, reopenedBubble.target.link?.loadState)
+        assertEquals(StatusGlyph.IDLE, reopenedBubble.statusGlyph)
+
         val hibernated = engine.updateLinkLoadState(linkId, LinkLoadState.HIBERNATED)
         assertTrue(hibernated.ok)
-        assertTrue(hibernated.value?.isHibernated == true)
-        assertEquals(LinkLoadState.HIBERNATED, hibernated.value?.target?.link?.loadState)
+        val hibernatedBubble = hibernated.value!!
+        assertTrue(hibernatedBubble.isHibernated)
+        assertEquals(LinkLoadState.HIBERNATED, hibernatedBubble.target.link?.loadState)
 
         // Error state syncs StatusGlyph.ERROR
         val err = engine.updateLinkLoadState(linkId, LinkLoadState.ERROR)
@@ -117,14 +135,16 @@ class BubbleStateEngineTest {
             actor = ActorKind.HUMAN,
         )
         assertTrue(tool.ok)
-        val toolId = tool.value!!.id
-        assertEquals(BubbleKind.MICRO_TOOL, tool.value!!.kind)
+        val toolBubble = tool.value!!
+        val toolId = toolBubble.id
+        assertEquals(BubbleKind.MICRO_TOOL, toolBubble.kind)
         assertTrue(engine.updateMicroToolSpec(toolId, MicroToolSpec(MicroToolType.SCRATCHPAD, "Updated Sketch", "Ink notes")).ok)
         assertEquals("Updated Sketch", engine.getBubble(toolId)?.label)
         assertTrue(engine.setTaskId("app-notes", 77).ok)
         assertEquals(77, engine.getBubble("app-notes")?.taskId)
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun maxDockedSlotsOverflowAndMaxActiveExpandedAutoCollapse() = runTest {
         var now = 200_000L
@@ -170,7 +190,7 @@ class BubbleStateEngineTest {
     }
 
     @Test
-    fun atomicWorkspacePresetRespectsVetosDowngradesAndClearsEphemeralAi() {
+    fun transactionalPresetAbortsAtomicallyAndBestEffortReportsPartial() {
         var now = 500_000L
         val engine = BubbleStateEngine(clock = { ++now })
         engine.registerAgentProfile(
@@ -207,39 +227,59 @@ class BubbleStateEngineTest {
         // Enable WRITING focus mode so active_present requests get downgraded
         engine.setFocusMode(FocusMode.WRITING)
 
-        val presetRes = engine.applyWorkspacePreset(
-            presetName = "Research",
-            specs = listOf(
-                PresetBubbleSpec(
-                    kind = BubbleKind.APP,
-                    packageName = "md.obsidian",
-                    label = "Obsidian",
-                    presentation = PresentationMode.EXPANDED_SIDE_SHEET,
-                    anchorEdge = AnchorEdge.LEFT,
-                ),
-                PresetBubbleSpec(
-                    kind = BubbleKind.LINK,
-                    url = "https://vetoed.example.com/doc?utm_source=ai",
-                    label = "Vetoed Doc",
-                ),
-                PresetBubbleSpec(
-                    kind = BubbleKind.MICRO_TOOL,
-                    label = "Outline",
-                    microToolSpec = MicroToolSpec(MicroToolType.CHECKLIST, "Outline"),
-                ),
+        val mixedSpecs = listOf(
+            PresetBubbleSpec(
+                kind = BubbleKind.APP,
+                packageName = "md.obsidian",
+                label = "Obsidian",
+                presentation = PresentationMode.EXPANDED_SIDE_SHEET,
+                anchorEdge = AnchorEdge.LEFT,
             ),
+            PresetBubbleSpec(
+                kind = BubbleKind.LINK,
+                url = "https://vetoed.example.com/doc?utm_source=ai",
+                label = "Vetoed Doc",
+            ),
+            PresetBubbleSpec(
+                kind = BubbleKind.MICRO_TOOL,
+                label = "Outline",
+                microToolSpec = MicroToolSpec(MicroToolType.CHECKLIST, "Outline"),
+            ),
+        )
+
+        // 1) ATOMIC mode (default): rolls back completely — existing ephemeral bubble is NOT wiped!
+        val atomicRes = engine.applyWorkspacePreset(
+            presetName = "Research",
+            specs = mixedSpecs,
             actor = ActorKind.AI,
             agentId = "research-ai",
             clearExistingAi = true,
             requestedAutonomyTier = AutonomyTier.ACTIVE_PRESENT,
+            mode = PresetApplyMode.ATOMIC,
         )
+        assertFalse(atomicRes.ok)
+        assertEquals(ErrorCode.DISMISSED_BY_USER, atomicRes.errorCode)
+        assertNotNull(engine.getBubble(oldEphemeral.id), "ATOMIC rollback must preserve existing ephemeral bubble")
+        assertNotNull(engine.getBubble(oldPinned.id), "ATOMIC rollback must preserve pinned bubble")
+        assertEquals(2, engine.listBubbles().size)
 
-        assertTrue(presetRes.ok)
-        val summary = presetRes.value!!
+        // 2) BEST_EFFORT mode: stages valid entries, downgrades under WRITING focus, and marks partial=true
+        val bestEffortRes = engine.applyWorkspacePreset(
+            presetName = "Research",
+            specs = mixedSpecs,
+            actor = ActorKind.AI,
+            agentId = "research-ai",
+            clearExistingAi = true,
+            requestedAutonomyTier = AutonomyTier.ACTIVE_PRESENT,
+            mode = PresetApplyMode.BEST_EFFORT,
+        )
+        assertTrue(bestEffortRes.ok)
+        val summary = bestEffortRes.value!!
         assertEquals("Research", summary.presetName)
+        assertTrue(summary.partial)
         assertEquals(1, summary.clearedCount) // oldEphemeral cleared; oldPinned preserved
         assertNotNull(engine.getBubble(oldPinned.id))
-        assertEquals(null, engine.getBubble(oldEphemeral.id))
+        assertNull(engine.getBubble(oldEphemeral.id))
         assertEquals(2, summary.staged.size)
         assertEquals(2, summary.downgraded.size) // WRITING focus downgraded both
         assertEquals(1, summary.blocked.size)
@@ -254,7 +294,7 @@ class BubbleStateEngineTest {
                 timestampEpochMs = 1000L + idx,
                 actor = ActorKind.AI,
                 method = "bubbles.open_app",
-                outcome = com.daylight.solos.bubbles.core.audit.AuditOutcome.ALLOWED,
+                outcome = AuditOutcome.ALLOWED,
             )
         }
         assertEquals(3, ring.size())

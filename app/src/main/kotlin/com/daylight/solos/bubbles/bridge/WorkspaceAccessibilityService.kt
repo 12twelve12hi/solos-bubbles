@@ -1,7 +1,6 @@
 package com.daylight.solos.bubbles.bridge
 
 import android.accessibilityservice.AccessibilityService
-import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -12,16 +11,30 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.lang.ref.WeakReference
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 
 /**
- * Global/overlay keyboard shortcuts supported on the Daylight DC-1 physical keyboard.
+ * Keyboard shortcuts supported by focused Sol:OS Bubbles overlay surfaces on the Daylight DC-1
+ * physical keyboard (`Meta+B`, `Meta+1..5`, `Esc`).
  */
 sealed class WorkspaceShortcut {
     data object ToggleRail : WorkspaceShortcut()
     data class SummonSlot(val slotIndex: Int) : WorkspaceShortcut() // 1..5
     data object CollapseActiveBubble : WorkspaceShortcut()
 }
+
+/**
+ * Honest runtime capability report for [WorkspaceAccessibilityService].
+ */
+data class AccessibilityCapabilityStatus(
+    val serviceConnected: Boolean,
+    val observesWindowStateChanged: Boolean,
+    val canRetrieveWindowContent: Boolean = false,
+    val globalKeyFilteringSupported: Boolean = false,
+    val imeWindowHeuristicActive: Boolean = false,
+    val note: String,
+)
 
 /**
  * Listener for privacy-filtered foreground app changes and service lifecycle updates.
@@ -33,9 +46,8 @@ interface WorkspaceObserverListener {
 }
 
 /**
- * Listener handling DC-1 physical keyboard shortcuts (`Meta+B`, `Meta+1..5`, `Esc`).
- * Return `true` ONLY when the shortcut actually consumed an action (e.g., return `false` on `Esc`
- * when no bubble is expanded so the underlying app receives `Esc` immediately).
+ * Listener handling DC-1 physical keyboard shortcuts (`Meta+B`, `Meta+1..5`, `Esc`) dispatched
+ * from focused overlay roots via [WorkspaceAccessibilityService.dispatchOverlayKeyEvent].
  */
 fun interface KeyboardShortcutListener {
     fun onShortcut(shortcut: WorkspaceShortcut): Boolean
@@ -46,18 +58,25 @@ fun interface KeyboardShortcutListener {
  * [AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED] with `canRetrieveWindowContent="false"`.
  *
  * CRITICAL DC-1 LIVEPAPER INVARIANT:
- * - Never enables `FLAG_REQUEST_TOUCH_EXPLORATION_MODE`.
- * - Leaves `FLAG_REQUEST_FILTER_KEY_EVENTS` disabled by default in XML; when opted in or when
- *   invoked, [onKeyEvent] executes an O(1) zero-allocation check and immediately returns `false`
- *   for all non-matching keys so physical keyboard latency stays well below 16ms.
+ * - Never declares or enables `FLAG_REQUEST_TOUCH_EXPLORATION_MODE` or
+ *   `FLAG_REQUEST_FILTER_KEY_EVENTS`, guaranteeing zero overhead on physical keyboard typing
+ *   and zero risk of splitting key down/up sequences in foreground apps.
+ * - Keyboard shortcuts (`Meta+B`, `Meta+1..5`, `Esc`) are dispatched solely from genuinely
+ *   focused overlay views via [dispatchOverlayKeyEvent], or via OEM/Sol:OS system keybindings.
  */
 class WorkspaceAccessibilityService : AccessibilityService() {
+
+    private data class CachedAppMeta(
+        val appLabel: String?,
+        val category: String,
+    )
+
+    private val appMetaCache = ConcurrentHashMap<String, CachedAppMeta>()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         serviceRef = WeakReference(this)
         _isConnected.value = true
-        applyKeyFilterFlag(globalKeyFilterOptIn)
         observerListeners.forEach { runCatching { it.onServiceConnectedChanged(true) } }
     }
 
@@ -66,7 +85,7 @@ class WorkspaceAccessibilityService : AccessibilityService() {
         if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
 
-        // Detect soft IME window switches without inspecting any window content or keystrokes.
+        // Heuristic soft-IME window detection without inspecting any window content or keystrokes.
         if (isInputMethodPackage(pkg)) {
             if (!_imeWindowVisible.value) {
                 _imeWindowVisible.value = true
@@ -80,39 +99,35 @@ class WorkspaceAccessibilityService : AccessibilityService() {
             return
         }
 
-        if (_imeWindowVisible.value) {
+        val activityClass = event.className?.toString()?.takeIf { it.isNotBlank() }
+        val current = _foregroundApp.value
+
+        // If the user switched to a different app package, reset soft-IME heuristic;
+        // do not clear IME merely because the SAME foreground app emitted a dialog/window event.
+        if (_imeWindowVisible.value && current != null && current.packageName != pkg) {
             _imeWindowVisible.value = false
             observerListeners.forEach { runCatching { it.onImeWindowChanged(false) } }
         }
 
-        val activityClass = event.className?.toString()?.takeIf { it.isNotBlank() }
-        val appLabel = resolveAppLabel(pkg)
-        val category = inferPrivacySafeCategory(pkg)
+        // Suppress duplicate emissions when both package and activity class are unchanged.
+        if (current != null && current.packageName == pkg && current.activityClass == activityClass) {
+            return
+        }
 
-        val current = _foregroundApp.value
         if (current != null && current.packageName != pkg) {
             _previousForegroundApp.value = current
         }
 
+        val meta = resolveCachedAppMeta(pkg)
         val metadata = ForegroundAppMetadata(
             packageName = pkg,
-            appLabel = appLabel,
+            appLabel = meta.appLabel,
             activityClass = activityClass,
-            category = category,
+            category = meta.category,
             isPrivacyFiltered = true,
         )
         _foregroundApp.value = metadata
         observerListeners.forEach { runCatching { it.onForegroundAppChanged(metadata) } }
-    }
-
-    /**
-     * Ultra-fast zero-delay physical keyboard shortcut hook.
-     * Immediately returns `false` on any non-matching key so normal typing is never delayed or swallowed.
-     */
-    override fun onKeyEvent(event: KeyEvent?): Boolean {
-        event ?: return false
-        val shortcut = matchShortcut(event) ?: return false
-        return dispatchShortcut(shortcut)
     }
 
     override fun onInterrupt() = Unit
@@ -122,6 +137,10 @@ class WorkspaceAccessibilityService : AccessibilityService() {
             serviceRef = WeakReference(null)
         }
         _isConnected.value = false
+        if (_imeWindowVisible.value) {
+            _imeWindowVisible.value = false
+            observerListeners.forEach { runCatching { it.onImeWindowChanged(false) } }
+        }
         observerListeners.forEach { runCatching { it.onServiceConnectedChanged(false) } }
         super.onDestroy()
     }
@@ -139,7 +158,7 @@ class WorkspaceAccessibilityService : AccessibilityService() {
     /**
      * Returns focus cleanly to the previous foreground app when a bubble collapses to dock.
      */
-    fun collapseToPreviousAppInternal(fallbackToBack: Boolean = true): Boolean {
+    fun collapseToPreviousAppInternal(fallbackToBack: Boolean = false): Boolean {
         val prev = _previousForegroundApp.value
         if (prev != null && prev.packageName != packageName) {
             val intent = packageManager.getLaunchIntentForPackage(prev.packageName)
@@ -157,30 +176,27 @@ class WorkspaceAccessibilityService : AccessibilityService() {
         return if (fallbackToBack) performGlobalAction(GLOBAL_ACTION_BACK) else false
     }
 
-    private fun applyKeyFilterFlag(enabled: Boolean) {
-        val info = serviceInfo ?: return
-        val newFlags = if (enabled) {
-            info.flags or AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
-        } else {
-            info.flags and AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS.inv()
+    private fun resolveCachedAppMeta(pkg: String): CachedAppMeta {
+        appMetaCache[pkg]?.let { return it }
+        if (appMetaCache.size >= MAX_APP_META_CACHE) {
+            appMetaCache.clear()
         }
-        if (newFlags != info.flags) {
-            info.flags = newFlags
-            runCatching { serviceInfo = info }
-        }
-    }
-
-    private fun resolveAppLabel(pkg: String): String? {
-        return runCatching {
-            val ai = packageManager.getApplicationInfo(
+        val appInfo = runCatching {
+            packageManager.getApplicationInfo(
                 pkg,
                 PackageManager.ApplicationInfoFlags.of(0L),
             )
-            packageManager.getApplicationLabel(ai)?.toString()?.take(48)
         }.getOrNull()
+        val label = appInfo?.let {
+            runCatching { packageManager.getApplicationLabel(it)?.toString()?.take(48) }.getOrNull()
+        }
+        val category = inferPrivacySafeCategory(pkg, appInfo)
+        return CachedAppMeta(appLabel = label, category = category).also {
+            appMetaCache[pkg] = it
+        }
     }
 
-    private fun inferPrivacySafeCategory(pkg: String): String {
+    private fun inferPrivacySafeCategory(pkg: String, appInfo: ApplicationInfo?): String {
         val lower = pkg.lowercase()
         return when {
             lower.contains("kindle") || lower.contains("readwise") || lower.contains("reader") ||
@@ -196,18 +212,12 @@ class WorkspaceAccessibilityService : AccessibilityService() {
             lower.contains("chrome") || lower.contains("firefox") || lower.contains("browser") ||
                 lower.contains("brave") || lower.contains("duckduckgo") || lower.contains("vivaldi") -> "browser"
             lower.startsWith("com.android.") || lower.startsWith("android") -> "system"
-            else -> inferFromAndroidAppCategory(pkg)
-        }
-    }
-
-    private fun inferFromAndroidAppCategory(pkg: String): String {
-        val appInfo = runCatching {
-            packageManager.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L))
-        }.getOrNull() ?: return "other"
-        return when (appInfo.category) {
-            ApplicationInfo.CATEGORY_NEWS -> "reading"
-            ApplicationInfo.CATEGORY_SOCIAL -> "messaging"
-            ApplicationInfo.CATEGORY_PRODUCTIVITY -> "notes"
+            appInfo != null -> when (appInfo.category) {
+                ApplicationInfo.CATEGORY_NEWS -> "reading"
+                ApplicationInfo.CATEGORY_SOCIAL -> "messaging"
+                ApplicationInfo.CATEGORY_PRODUCTIVITY -> "notes"
+                else -> "other"
+            }
             else -> "other"
         }
     }
@@ -221,10 +231,9 @@ class WorkspaceAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private var serviceRef: WeakReference<WorkspaceAccessibilityService> = WeakReference(null)
+        private const val MAX_APP_META_CACHE: Int = 128
 
-        @Volatile
-        private var globalKeyFilterOptIn: Boolean = false
+        private var serviceRef: WeakReference<WorkspaceAccessibilityService> = WeakReference(null)
 
         private val observerListeners: CopyOnWriteArraySet<WorkspaceObserverListener> =
             CopyOnWriteArraySet()
@@ -261,17 +270,27 @@ class WorkspaceAccessibilityService : AccessibilityService() {
         }
 
         /**
-         * Enables or disables global accessibility key filtering at runtime.
-         * Disabled by default to honor the DC-1 sub-16ms keyboard latency invariant.
+         * Returns an honest capability report for `/health`, diagnostics, and the Companion Console.
          */
-        fun setGlobalKeyFilterEnabled(enabled: Boolean) {
-            globalKeyFilterOptIn = enabled
-            serviceRef.get()?.applyKeyFilterFlag(enabled)
+        fun capabilityStatus(): AccessibilityCapabilityStatus {
+            val connected = _isConnected.value
+            return AccessibilityCapabilityStatus(
+                serviceConnected = connected,
+                observesWindowStateChanged = connected,
+                canRetrieveWindowContent = false,
+                globalKeyFilteringSupported = false,
+                imeWindowHeuristicActive = connected && _imeWindowVisible.value,
+                note = if (connected) {
+                    "Zero-key-latency TYPE_WINDOW_STATE_CHANGED observer active; shortcuts apply inside focused overlay surfaces."
+                } else {
+                    "Accessibility observer not connected; foreground app tracking inactive."
+                },
+            )
         }
 
         /**
-         * Pure O(1) shortcut matcher shared between [onKeyEvent] and focused overlay views.
-         * Returns `null` immediately for all normal typing keys.
+         * Pure O(1) shortcut matcher for genuinely focused overlay views (`BubbleRailOverlay`,
+         * `LinkReaderCard`, `MicroToolCard`). Never installed as a global accessibility key filter.
          */
         fun matchShortcut(event: KeyEvent): WorkspaceShortcut? {
             if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount > 0) return null
@@ -296,7 +315,7 @@ class WorkspaceAccessibilityService : AccessibilityService() {
 
         /**
          * Allows focused overlay views (`BubbleRailOverlay`, `LinkReaderCard`, `MicroToolCard`)
-         * to dispatch DC-1 keyboard shortcuts through the exact same listener pipeline.
+         * to dispatch DC-1 keyboard shortcuts through the registered [KeyboardShortcutListener] pipeline.
          */
         fun dispatchOverlayKeyEvent(event: KeyEvent): Boolean {
             val shortcut = matchShortcut(event) ?: return false
@@ -307,7 +326,7 @@ class WorkspaceAccessibilityService : AccessibilityService() {
 
         fun performHome(): Boolean = serviceRef.get()?.performHomeAction() ?: false
 
-        fun collapseToPreviousApp(fallbackToBack: Boolean = true): Boolean =
+        fun collapseToPreviousApp(fallbackToBack: Boolean = false): Boolean =
             serviceRef.get()?.collapseToPreviousAppInternal(fallbackToBack) ?: false
 
         private fun dispatchShortcut(shortcut: WorkspaceShortcut): Boolean {

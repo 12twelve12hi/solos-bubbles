@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""
+sol-workflow — Turnkey Calm Agent Workflows CLI for Daylight DC-1 Sol:OS Bubbles.
+
+Workflows:
+  morning-reading   Extract URLs/Markdown/RSS and quietly stage Flynx Link Bubbles
+  agent-watch       Wrap any command/agent with a veto-aware AGENT_PROGRESS bubble
+  session           Orchestrate calm `research`, `deep-read`, `review`, or `clear` sessions
+  companion-daemon  Reactive SSE listener tracking focus mode & human vetoes
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+_WORKFLOWS_DIR = str(Path(__file__).resolve().parent)
+if _WORKFLOWS_DIR not in sys.path:
+    sys.path.insert(0, _WORKFLOWS_DIR)
+
+from sol_workflows.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())
