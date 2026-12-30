@@ -1,0 +1,962 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://daylightcomputer.com/schemas/solos-bubbles/v1/bubbles-api.json",
+  "title": "Sol:OS Bubbles System API & State Schema (v1)",
+  "description": "Formal JSON Schema for the Daylight DC-1 Sol:OS Calm Human + AI-Controllable Bubbles System. Defines BubbleState, WorkspaceSnapshot, AI Control Plane RPC/HTTP/ADB/MCP primitives, reactive events, error codes, per-agent permission levels, and the ring-buffer audit log.",
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/RpcRequest" },
+    { "$ref": "#/$defs/RpcResponse" },
+    { "$ref": "#/$defs/ReactiveEvent" },
+    { "$ref": "#/$defs/WorkspaceSnapshot" },
+    { "$ref": "#/$defs/BubbleState" },
+    { "$ref": "#/$defs/AuditLogEntry" }
+  ],
+  "$defs": {
+    "BubbleKind": {
+      "type": "string",
+      "enum": ["app", "conversation", "link", "micro_tool"],
+      "description": "Four first-class bubble archetypes under the unified engine: freeform/app window bubble, targeted messaging conversation bubble, Flynx-style preloaded link/reader bubble, or lightweight native ephemeral micro-tool/agent bubble."
+    },
+    "LinkLoadState": {
+      "type": "string",
+      "enum": ["queued", "loading", "ready", "hibernated", "error"],
+      "description": "Background preload & WebView hibernation lifecycle state for Link Bubbles."
+    },
+    "StatusGlyph": {
+      "type": "string",
+      "enum": ["idle", "loading", "running", "needs_human", "unread_count", "done", "error"],
+      "description": "Pure high-contrast monochrome geometric status indicator rendered on the bubble pill (never color-dependent)."
+    },
+    "PresentationMode": {
+      "type": "string",
+      "enum": [
+        "collapsed_dock",
+        "expanded_floating",
+        "expanded_side_sheet",
+        "overflow",
+        "dismissed"
+      ],
+      "description": "Visual presentation state of a bubble. Collapsed/overflow bubbles hibernate their Activity/surface aggressively."
+    },
+    "AnchorEdge": {
+      "type": "string",
+      "enum": ["left", "right"]
+    },
+    "ActorKind": {
+      "type": "string",
+      "enum": ["human", "ai", "system"]
+    },
+    "PinPolicy": {
+      "type": "string",
+      "enum": ["ephemeral", "session_pinned", "persistent"],
+      "description": "Lifecycle retention policy. AI-created bubbles default to ephemeral unless promoted by the human."
+    },
+    "AutonomyTier": {
+      "type": "string",
+      "enum": ["silent_stage", "subtle_nudge", "active_present"],
+      "description": "Human-AI Co-Agency presentation authority tier. silent_stage docks quietly; subtle_nudge briefly shows a monochrome status glyph/caption on the rail; active_present expands a floating card or side sheet (strictly gated by focusMode, stylusActive, typingActive, permissions, and dismissal memory)."
+    },
+    "FocusMode": {
+      "type": "string",
+      "enum": ["off", "reading", "writing", "dnd"]
+    },
+    "Orientation": {
+      "type": "string",
+      "enum": ["portrait", "landscape"]
+    },
+    "RailState": {
+      "type": "string",
+      "enum": ["expanded_pill", "auto_tucked_tab", "hidden"]
+    },
+    "AgentPermissionLevel": {
+      "type": "string",
+      "enum": ["read_only", "stage_only", "full_control"],
+      "description": "Per-agent capability tier. read_only: get_workspace + list_available_targets only. stage_only: may stage collapsed bubbles (silent_stage/subtle_nudge) and update own status/dismiss own bubbles. full_control: may also request active_present, set_presentation, and apply_workspace_preset (still bounded by human veto & focus/input guardrails)."
+    },
+    "ErrorCode": {
+      "type": "string",
+      "enum": [
+        "DISMISSED_BY_USER",
+        "PERMISSION_DENIED",
+        "DOWNGRADED_TO_SILENT_STAGE",
+        "FOCUS_MODE_BLOCKED",
+        "INPUT_ACTIVE_DEFERRED",
+        "RATE_LIMITED",
+        "TARGET_NOT_FOUND",
+        "TARGET_NOT_RESIZABLE_FALLBACK",
+        "BUBBLE_NOT_FOUND",
+        "CAPACITY_OVERFLOW",
+        "INVALID_ARGUMENT",
+        "INTERNAL_ERROR"
+      ]
+    },
+    "LinkTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "readerMode"],
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "description": "Requested HTTP/HTTPS URL for a Flynx-style Link Bubble."
+        },
+        "finalUrl": {
+          "type": ["string", "null"],
+          "format": "uri",
+          "description": "Resolved post-redirect canonical URL."
+        },
+        "title": {
+          "type": ["string", "null"],
+          "maxLength": 160,
+          "description": "Extracted page or article title once preloaded."
+        },
+        "domain": {
+          "type": ["string", "null"],
+          "maxLength": 128,
+          "description": "Registrable host/domain displayed on hover peek and monogram badge."
+        },
+        "readerMode": {
+          "type": "boolean",
+          "default": true,
+          "description": "Default calm Sol:OS Monochrome Reader Mode vs full WebView rendering."
+        },
+        "loadState": {
+          "$ref": "#/$defs/LinkLoadState",
+          "default": "queued"
+        },
+        "loadProgress": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "readingTimeMin": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Estimated reading time in minutes extracted during background preload."
+        }
+      }
+    },
+    "BubbleTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "packageName": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "description": "Android package name (or 'com.daylight.solos.bubbles' for native micro-tools and link bubbles)."
+        },
+        "component": {
+          "type": ["string", "null"],
+          "description": "Optional explicit ComponentName (e.g., 'com.example.app/.MainActivity')."
+        },
+        "intentUri": {
+          "type": ["string", "null"],
+          "description": "Optional deep-link or intent URI for launching or navigating directly to a target view."
+        },
+        "shortcutId": {
+          "type": ["string", "null"],
+          "description": "Android dynamic/pinned ShortcutInfo ID for targeted conversation bubbles."
+        },
+        "locusId": {
+          "type": ["string", "null"],
+          "description": "Android LocusId identifying a conversation or workspace context."
+        },
+        "conversationKey": {
+          "type": ["string", "null"],
+          "description": "Normalized conversation lookup key (NotificationListener StatusBarNotification key or synthetic '<pkg>:<shortcutId|threadId>')."
+        },
+        "link": {
+          "oneOf": [
+            { "$ref": "#/$defs/LinkTarget" },
+            { "type": "null" }
+          ],
+          "description": "Required when kind == 'link'; holds Flynx-style URL, readerMode, loadState, and extracted metadata."
+        }
+      }
+    },
+    "MonochromeIcon": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "value"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["glyph_name", "app_monochrome", "initials", "svg_path"],
+          "description": "Strict monochrome icon descriptor rendered using Sol:OS --os-900/--os-0 tokens."
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Geometric glyph token (e.g. 'chat', 'timer', 'note', 'agent', 'checklist'), package name, 1-2 char initials, or normalized 24x24 SVG path data."
+        },
+        "badgePattern": {
+          "type": "string",
+          "enum": ["none", "solid_dot", "ring", "diagonal_hatch", "check"],
+          "default": "none"
+        }
+      }
+    },
+    "BubbleGeometry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["anchorEdge", "widthDp", "heightDp", "offsetY"],
+      "properties": {
+        "anchorEdge": { "$ref": "#/$defs/AnchorEdge" },
+        "widthDp": {
+          "type": "integer",
+          "minimum": 240,
+          "maximum": 1200,
+          "description": "Requested expanded width in density-independent pixels (dp)."
+        },
+        "heightDp": {
+          "type": "integer",
+          "minimum": 160,
+          "maximum": 1200,
+          "description": "Requested expanded height in density-independent pixels (dp)."
+        },
+        "offsetY": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Vertical offset in dp from the top of the active logical viewport (1184x1584 / 1584x1184)."
+        }
+      }
+    },
+    "BubbleOrigin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actor"],
+      "properties": {
+        "actor": { "$ref": "#/$defs/ActorKind" },
+        "creatorAgentId": {
+          "type": ["string", "null"],
+          "description": "Identifier of the AI agent or CLI client that created/staged the bubble."
+        },
+        "reason": {
+          "type": ["string", "null"],
+          "maxLength": 160,
+          "description": "Short, human-inspectable rationale shown in hover peek and audit log."
+        }
+      }
+    },
+    "DismissalMemory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dismissCount", "suppressedForSession"],
+      "properties": {
+        "dismissCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lastDismissedAtEpochMs": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "cooldownUntilEpochMs": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Timestamp before which AI re-staging of this target/conversation is rejected with DISMISSED_BY_USER."
+        },
+        "suppressedForSession": {
+          "type": "boolean",
+          "description": "True when the user explicitly dismissed an AI-staged bubble during the current session."
+        },
+        "lastDismissedBy": {
+          "type": ["string", "null"],
+          "enum": ["human", "ai", "system", null]
+        }
+      }
+    },
+    "MicroToolAction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "style": {
+          "type": "string",
+          "enum": ["primary_ink", "secondary_outline", "destructive_outline"],
+          "default": "secondary_outline"
+        }
+      }
+    },
+    "MicroToolSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["toolType", "title"],
+      "properties": {
+        "toolType": {
+          "type": "string",
+          "enum": ["timer", "scratchpad", "checklist", "agent_progress", "quick_capture", "custom_card"]
+        },
+        "title": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "body": { "type": ["string", "null"], "maxLength": 1024 },
+        "progressFraction": {
+          "type": ["number", "null"],
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "checklistItems": {
+          "type": "array",
+          "maxItems": 12,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "text", "checked"],
+            "properties": {
+              "id": { "type": "string" },
+              "text": { "type": "string", "maxLength": 120 },
+              "checked": { "type": "boolean" }
+            }
+          }
+        },
+        "actions": {
+          "type": "array",
+          "maxItems": 4,
+          "items": { "$ref": "#/$defs/MicroToolAction" }
+        }
+      }
+    },
+    "BubbleState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "target",
+        "label",
+        "monochromeIcon",
+        "statusGlyph",
+        "presentation",
+        "geometry",
+        "origin",
+        "pinPolicy",
+        "autonomyTier",
+        "dismissalMemory"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9._:-]{1,96}$"
+        },
+        "kind": { "$ref": "#/$defs/BubbleKind" },
+        "target": { "$ref": "#/$defs/BubbleTarget" },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "monochromeIcon": { "$ref": "#/$defs/MonochromeIcon" },
+        "statusGlyph": { "$ref": "#/$defs/StatusGlyph" },
+        "unreadCount": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Numeric count rendered when statusGlyph == 'unread_count'."
+        },
+        "shortCaption": {
+          "type": ["string", "null"],
+          "maxLength": 96,
+          "description": "Single-line calm caption displayed on stylus hover peek or subtle nudge."
+        },
+        "presentation": { "$ref": "#/$defs/PresentationMode" },
+        "geometry": { "$ref": "#/$defs/BubbleGeometry" },
+        "origin": { "$ref": "#/$defs/BubbleOrigin" },
+        "pinPolicy": { "$ref": "#/$defs/PinPolicy" },
+        "autonomyTier": { "$ref": "#/$defs/AutonomyTier" },
+        "dismissalMemory": { "$ref": "#/$defs/DismissalMemory" },
+        "microToolSpec": {
+          "oneOf": [
+            { "$ref": "#/$defs/MicroToolSpec" },
+            { "type": "null" }
+          ]
+        },
+        "taskId": {
+          "type": ["integer", "null"],
+          "description": "Android ActivityTaskManager taskId when bound to a live/hibernated Activity task."
+        },
+        "isHibernated": {
+          "type": "boolean",
+          "default": true,
+          "description": "True when the bubble's floating Activity surface is stopped/detached to guarantee near-zero idle overhead."
+        },
+        "createdAtEpochMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "updatedAtEpochMs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "ForegroundAppMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["packageName", "isPrivacyFiltered"],
+      "description": "Privacy-filtered metadata about the foreground app. Never includes raw screen text, notification bodies, or keystroke content.",
+      "properties": {
+        "packageName": { "type": "string" },
+        "appLabel": { "type": ["string", "null"] },
+        "activityClass": { "type": ["string", "null"] },
+        "category": {
+          "type": ["string", "null"],
+          "enum": ["reading", "writing", "messaging", "browser", "notes", "system", "other", null]
+        },
+        "isPrivacyFiltered": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "ViewportMetrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["widthDp", "heightDp", "activeWidthPx", "activeHeightPx", "density"],
+      "properties": {
+        "widthDp": { "type": "integer", "minimum": 1 },
+        "heightDp": { "type": "integer", "minimum": 1 },
+        "activeWidthPx": { "type": "integer", "minimum": 1 },
+        "activeHeightPx": { "type": "integer", "minimum": 1 },
+        "density": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "WorkspaceSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "foregroundApp",
+        "dockedBubbles",
+        "activeBubbles",
+        "overflowBubbles",
+        "focusMode",
+        "stylusActive",
+        "typingActive",
+        "orientation",
+        "railState",
+        "timestampEpochMs"
+      ],
+      "properties": {
+        "foregroundApp": {
+          "oneOf": [
+            { "$ref": "#/$defs/ForegroundAppMetadata" },
+            { "type": "null" }
+          ]
+        },
+        "dockedBubbles": {
+          "type": "array",
+          "maxItems": 5,
+          "items": { "$ref": "#/$defs/BubbleState" },
+          "description": "Up to 5 visible docked bubbles on the calm monochrome Bubble Rail."
+        },
+        "activeBubbles": {
+          "type": "array",
+          "maxItems": 2,
+          "items": { "$ref": "#/$defs/BubbleState" },
+          "description": "Currently expanded floating cards or side sheets."
+        },
+        "overflowBubbles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BubbleState" },
+          "description": "Additional staged bubbles beyond the 5-slot rail cap, accessible via overflow drawer."
+        },
+        "focusMode": { "$ref": "#/$defs/FocusMode" },
+        "stylusActive": {
+          "type": "boolean",
+          "description": "True while Wacom EMR stylus is hovering or actively inking on the LivePaper surface."
+        },
+        "typingActive": {
+          "type": "boolean",
+          "description": "True while soft IME is visible or physical Bluetooth keyboard input occurred within the typing debounce window."
+        },
+        "orientation": { "$ref": "#/$defs/Orientation" },
+        "railState": { "$ref": "#/$defs/RailState" },
+        "viewport": { "$ref": "#/$defs/ViewportMetrics" },
+        "timestampEpochMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "AvailableTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "target", "label", "resizeable", "source"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/BubbleKind" },
+        "target": { "$ref": "#/$defs/BubbleTarget" },
+        "label": { "type": "string" },
+        "subtitle": { "type": ["string", "null"] },
+        "resizeable": { "type": "boolean" },
+        "source": {
+          "type": "string",
+          "enum": ["installed_app", "active_notification", "dynamic_shortcut", "locus_history", "micro_tool_builtin"]
+        },
+        "unreadCount": { "type": "integer", "minimum": 0, "default": 0 }
+      }
+    },
+    "AgentPermissionProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agentId", "permissionLevel", "allowedPackages", "maxStagedBubbles"],
+      "properties": {
+        "agentId": { "type": "string", "minLength": 1 },
+        "displayName": { "type": "string" },
+        "permissionLevel": { "$ref": "#/$defs/AgentPermissionLevel" },
+        "allowedPackages": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Empty array means all non-restricted packages are permitted; non-empty restricts agent to listed packages."
+        },
+        "maxStagedBubbles": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10,
+          "default": 3
+        },
+        "allowActivePresent": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "AuditLogEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "timestampEpochMs", "actor", "method", "outcome"],
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Monotonically increasing sequence number in the bounded ring buffer (default capacity 256)."
+        },
+        "timestampEpochMs": { "type": "integer", "minimum": 0 },
+        "actor": { "$ref": "#/$defs/ActorKind" },
+        "agentId": { "type": ["string", "null"] },
+        "permissionLevel": {
+          "oneOf": [
+            { "$ref": "#/$defs/AgentPermissionLevel" },
+            { "type": "null" }
+          ]
+        },
+        "method": { "type": "string" },
+        "bubbleId": { "type": ["string", "null"] },
+        "targetSummary": { "type": ["string", "null"] },
+        "requestedAutonomyTier": {
+          "oneOf": [
+            { "$ref": "#/$defs/AutonomyTier" },
+            { "type": "null" }
+          ]
+        },
+        "effectiveAutonomyTier": {
+          "oneOf": [
+            { "$ref": "#/$defs/AutonomyTier" },
+            { "type": "null" }
+          ]
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["allowed", "downgraded", "denied", "failed"]
+        },
+        "errorCode": {
+          "oneOf": [
+            { "$ref": "#/$defs/ErrorCode" },
+            { "type": "null" }
+          ]
+        },
+        "reason": { "type": ["string", "null"] },
+        "latencyMs": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "WorkspacePresetEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "target"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/BubbleKind" },
+        "target": { "$ref": "#/$defs/BubbleTarget" },
+        "label": { "type": ["string", "null"] },
+        "presentation": { "$ref": "#/$defs/PresentationMode" },
+        "geometry": { "$ref": "#/$defs/BubbleGeometry" },
+        "pinPolicy": { "$ref": "#/$defs/PinPolicy" },
+        "microToolSpec": {
+          "oneOf": [
+            { "$ref": "#/$defs/MicroToolSpec" },
+            { "type": "null" }
+          ]
+        },
+        "linkUpdate": {
+          "oneOf": [
+            { "$ref": "#/$defs/LinkTarget" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "RpcCallerContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actor"],
+      "properties": {
+        "actor": { "$ref": "#/$defs/ActorKind" },
+        "agentId": { "type": ["string", "null"] },
+        "authToken": { "type": ["string", "null"] }
+      }
+    },
+    "RpcRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jsonrpc", "id", "method", "params"],
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "id": { "type": ["string", "integer"] },
+        "caller": { "$ref": "#/$defs/RpcCallerContext" },
+        "method": {
+          "type": "string",
+          "enum": [
+            "bubbles.get_workspace",
+            "bubbles.list_available_targets",
+            "bubbles.open_app",
+            "bubbles.open_conversation",
+            "bubbles.open_link",
+            "bubbles.open_micro_tool",
+            "bubbles.set_presentation",
+            "bubbles.update_status",
+            "bubbles.dismiss",
+            "bubbles.clear_ai_staged",
+            "bubbles.apply_workspace_preset",
+            "bubbles.get_audit_log"
+          ]
+        },
+        "params": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "method": { "const": "bubbles.get_workspace" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/ParamsGetWorkspace" } } }
+        },
+        {
+          "if": { "properties": { "method": { "const": "bubbles.list_available_targets" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/ParamsListAvailableTargets" } } }
+        },
+        {
+          "if": { "properties": { "method": { "const": "bubbles.open_app" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/ParamsOpenApp" } } }
+        },
+        {
+          "if": { "properties": { "method": { "const": "bubbles.open_conversation" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/ParamsOpenConversation" } } }
+        },
+        {
+          "if": { "properties": { "method": { "const": "bubbles.open_link" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/ParamsOpenLink" } } }
+        },
+        {
+          "if": { "properties": { "method": { "const": "bubbles.open_micro_tool" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/ParamsOpenMicroTool" } } }
+        },
+        {
+          "if": { "properties": { "method": { "const": "bubbles.set_presentation" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/ParamsSetPresentation" } } }
+        },
+        {
+          "if": { "properties": { "method": { "const": "bubbles.update_status" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/ParamsUpdateStatus" } } }
+        },
+        {
+          "if": { "properties": { "method": { "const": "bubbles.dismiss" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/ParamsDismiss" } } }
+        },
+        {
+          "if": { "properties": { "method": { "const": "bubbles.clear_ai_staged" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/ParamsClearAiStaged" } } }
+        },
+        {
+          "if": { "properties": { "method": { "const": "bubbles.apply_workspace_preset" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/ParamsApplyWorkspacePreset" } } }
+        },
+        {
+          "if": { "properties": { "method": { "const": "bubbles.get_audit_log" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/ParamsGetAuditLog" } } }
+        }
+      ]
+    },
+    "ParamsGetWorkspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "includeOverflow": { "type": "boolean", "default": true }
+      }
+    },
+    "ParamsListAvailableTargets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kinds": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BubbleKind" }
+        },
+        "packageFilter": { "type": ["string", "null"] },
+        "query": { "type": ["string", "null"] },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 40 }
+      }
+    },
+    "ParamsOpenApp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["packageName"],
+      "properties": {
+        "packageName": { "type": "string", "minLength": 1 },
+        "component": { "type": ["string", "null"] },
+        "intentUri": { "type": ["string", "null"] },
+        "label": { "type": ["string", "null"], "maxLength": 48 },
+        "presentation": { "$ref": "#/$defs/PresentationMode", "default": "collapsed_dock" },
+        "autonomyTier": { "$ref": "#/$defs/AutonomyTier", "default": "silent_stage" },
+        "pinPolicy": { "$ref": "#/$defs/PinPolicy", "default": "ephemeral" },
+        "geometry": { "$ref": "#/$defs/BubbleGeometry" },
+        "reason": { "type": ["string", "null"], "maxLength": 160 }
+      }
+    },
+    "ParamsOpenConversation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["packageName"],
+      "properties": {
+        "packageName": { "type": "string", "minLength": 1 },
+        "shortcutId": { "type": ["string", "null"] },
+        "locusId": { "type": ["string", "null"] },
+        "conversationKey": { "type": ["string", "null"] },
+        "intentUri": { "type": ["string", "null"] },
+        "contactName": { "type": ["string", "null"], "maxLength": 48 },
+        "presentation": { "$ref": "#/$defs/PresentationMode", "default": "collapsed_dock" },
+        "autonomyTier": { "$ref": "#/$defs/AutonomyTier", "default": "silent_stage" },
+        "pinPolicy": { "$ref": "#/$defs/PinPolicy", "default": "ephemeral" },
+        "geometry": { "$ref": "#/$defs/BubbleGeometry" },
+        "reason": { "type": ["string", "null"], "maxLength": 160 }
+      }
+    },
+    "ParamsOpenLink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "description": "HTTP/HTTPS URL to preload and stage as a Flynx-style Link Bubble."
+        },
+        "readerMode": {
+          "type": "boolean",
+          "default": true,
+          "description": "Render in calm Sol:OS Monochrome Reader Mode by default."
+        },
+        "title": { "type": ["string", "null"], "maxLength": 160 },
+        "presentation": { "$ref": "#/$defs/PresentationMode", "default": "collapsed_dock" },
+        "anchorEdge": { "$ref": "#/$defs/AnchorEdge" },
+        "autonomyTier": { "$ref": "#/$defs/AutonomyTier", "default": "silent_stage" },
+        "pinPolicy": { "$ref": "#/$defs/PinPolicy", "default": "ephemeral" },
+        "geometry": { "$ref": "#/$defs/BubbleGeometry" },
+        "reason": { "type": ["string", "null"], "maxLength": 160 }
+      }
+    },
+    "ParamsOpenMicroTool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label", "microToolSpec"],
+      "properties": {
+        "id": { "type": ["string", "null"] },
+        "label": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "monochromeIcon": { "$ref": "#/$defs/MonochromeIcon" },
+        "microToolSpec": { "$ref": "#/$defs/MicroToolSpec" },
+        "statusGlyph": { "$ref": "#/$defs/StatusGlyph", "default": "idle" },
+        "shortCaption": { "type": ["string", "null"], "maxLength": 96 },
+        "presentation": { "$ref": "#/$defs/PresentationMode", "default": "collapsed_dock" },
+        "autonomyTier": { "$ref": "#/$defs/AutonomyTier", "default": "silent_stage" },
+        "pinPolicy": { "$ref": "#/$defs/PinPolicy", "default": "ephemeral" },
+        "geometry": { "$ref": "#/$defs/BubbleGeometry" },
+        "reason": { "type": ["string", "null"], "maxLength": 160 }
+      }
+    },
+    "ParamsSetPresentation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bubbleId", "presentation"],
+      "properties": {
+        "bubbleId": { "type": "string", "minLength": 1 },
+        "presentation": { "$ref": "#/$defs/PresentationMode" },
+        "geometry": { "$ref": "#/$defs/BubbleGeometry" },
+        "autonomyTier": { "$ref": "#/$defs/AutonomyTier", "default": "active_present" },
+        "reason": { "type": ["string", "null"], "maxLength": 160 }
+      }
+    },
+    "ParamsUpdateStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bubbleId", "statusGlyph"],
+      "properties": {
+        "bubbleId": { "type": "string", "minLength": 1 },
+        "statusGlyph": { "$ref": "#/$defs/StatusGlyph" },
+        "unreadCount": { "type": ["integer", "null"], "minimum": 0 },
+        "shortCaption": { "type": ["string", "null"], "maxLength": 96 },
+        "microToolSpec": {
+          "oneOf": [
+            { "$ref": "#/$defs/MicroToolSpec" },
+            { "type": "null" }
+          ]
+        },
+        "linkUpdate": {
+          "oneOf": [
+            { "$ref": "#/$defs/LinkTarget" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "ParamsDismiss": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bubbleId"],
+      "properties": {
+        "bubbleId": { "type": "string", "minLength": 1 },
+        "recordUserVeto": { "type": "boolean", "default": false },
+        "reason": { "type": ["string", "null"], "maxLength": 160 }
+      }
+    },
+    "ParamsClearAiStaged": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agentId": {
+          "type": ["string", "null"],
+          "description": "If null, clears all ephemeral AI-staged bubbles across all agents."
+        },
+        "includePinned": { "type": "boolean", "default": false }
+      }
+    },
+    "ParamsApplyWorkspacePreset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["presetName", "bubbles"],
+      "properties": {
+        "presetName": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "replaceExistingEphemeral": { "type": "boolean", "default": true },
+        "autonomyTier": { "$ref": "#/$defs/AutonomyTier", "default": "silent_stage" },
+        "bubbles": {
+          "type": "array",
+          "maxItems": 8,
+          "items": { "$ref": "#/$defs/WorkspacePresetEntry" }
+        },
+        "reason": { "type": ["string", "null"], "maxLength": 160 }
+      }
+    },
+    "ParamsGetAuditLog": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sinceSeq": { "type": "integer", "minimum": 0, "default": 0 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 256, "default": 50 }
+      }
+    },
+    "RpcWarning": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "$ref": "#/$defs/ErrorCode" },
+        "message": { "type": "string" }
+      }
+    },
+    "RpcError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "$ref": "#/$defs/ErrorCode" },
+        "message": { "type": "string" },
+        "retryAfterMs": { "type": ["integer", "null"], "minimum": 0 },
+        "details": { "type": "object" }
+      }
+    },
+    "RpcResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jsonrpc", "id", "ok"],
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "id": { "type": ["string", "integer"] },
+        "ok": { "type": "boolean" },
+        "result": { "type": ["object", "array", "null"] },
+        "warnings": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RpcWarning" }
+        },
+        "error": {
+          "oneOf": [
+            { "$ref": "#/$defs/RpcError" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "ReactiveEventType": {
+      "type": "string",
+      "enum": [
+        "bubble_expanded",
+        "bubble_collapsed",
+        "bubble_pinned",
+        "bubble_dismissed_by_human",
+        "focus_mode_changed"
+      ]
+    },
+    "ReactiveEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["eventId", "type", "timestampEpochMs", "payload"],
+      "properties": {
+        "eventId": { "type": "string", "minLength": 1 },
+        "type": { "$ref": "#/$defs/ReactiveEventType" },
+        "timestampEpochMs": { "type": "integer", "minimum": 0 },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "bubbleId": { "type": ["string", "null"] },
+            "bubbleKind": {
+              "oneOf": [
+                { "$ref": "#/$defs/BubbleKind" },
+                { "type": "null" }
+              ]
+            },
+            "packageName": { "type": ["string", "null"] },
+            "conversationKey": { "type": ["string", "null"] },
+            "presentation": {
+              "oneOf": [
+                { "$ref": "#/$defs/PresentationMode" },
+                { "type": "null" }
+              ]
+            },
+            "pinPolicy": {
+              "oneOf": [
+                { "$ref": "#/$defs/PinPolicy" },
+                { "type": "null" }
+              ]
+            },
+            "focusMode": {
+              "oneOf": [
+                { "$ref": "#/$defs/FocusMode" },
+                { "type": "null" }
+              ]
+            },
+            "previousFocusMode": {
+              "oneOf": [
+                { "$ref": "#/$defs/FocusMode" },
+                { "type": "null" }
+              ]
+            },
+            "cooldownUntilEpochMs": { "type": ["integer", "null"], "minimum": 0 }
+          }
+        }
+      }
+    }
+  }
+}
